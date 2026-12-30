@@ -611,13 +611,26 @@ try {
   }
   async function evaluationJourney() {
     const employee = process.env.EDI_SMOKE_DOCUMENT_READER_EMAIL
-    const multi = process.env.EDI_SMOKE_MULTI_ORG_EMAIL
-    assert(employee && multi, 'Set the employee and multi-organization test emails.')
+    const orgAdmin = process.env.EDI_SMOKE_ORG_ADMIN_EMAIL
+    assert(employee && orgAdmin, 'Set the employee and organization admin test emails.')
     await form('login', { email: admin, password: adminPassword })
-    await text('.details', 'Organization admin')
-    const dashboard = await evaluate('document.querySelector("nav a[href^=\\"#evaluations/\\"]").getAttribute("href").slice(1)')
-    const org = dashboard.split('/')[1]
-
+    await text('.details', 'Platform super admin')
+    await go('organizations', 'Organizations')
+    const orgSlug = process.env.EDI_SMOKE_EVALUATION_ORG_SLUG ?? 'edi-test-acme'
+    const organizations = await until(() => evaluate(`(() => {
+      const records = [...document.querySelectorAll('.record:has(a[href^="#evaluations/"])')]
+      const map = Object.fromEntries(records.map(record => [
+        record.querySelector('input[name=slug]').value,
+        record.querySelector('a[href^="#evaluations/"]').getAttribute('href').split('/').at(-1),
+      ]))
+      return map[${q(orgSlug)}] && map['edi-test-beacon'] ? map : null
+    })()`), 'active benchmark organizations')
+    const org = organizations[orgSlug]
+    const beacon = organizations['edi-test-beacon']
+    const dashboard = 'evaluations/' + org
+    await go(dashboard, 'Switch organization')
+    await form('switch-document-org')
+    await text('h1', 'Evaluations')
     await go('evaluation-dataset/' + org, 'Benchmark dataset')
     await text('main', 'synthetic-insurance-v1')
     await text('main', '100 labeled questions')
@@ -659,25 +672,26 @@ try {
     await form('logout')
     await text('h1', 'Sign in')
 
-    await form('login', { email: employee, password: adminPassword })
-    await text('.details', 'Employee')
-    await go(dashboard, 'Access unavailable')
-    assert.equal(await evaluate('document.querySelector("[data-action=start-evaluation]")'), null)
-    await form('logout')
-    await text('h1', 'Sign in')
+    for (const email of [employee, orgAdmin]) {
+      await form('login', { email, password: adminPassword })
+      await text('h1', 'Your account')
+      await go(dashboard, 'Access unavailable')
+      assert.equal(await evaluate('document.querySelector("[data-action=start-evaluation]")'), null)
+      assert.equal(await evaluate('document.querySelector("a[href^=\\"#evaluations/\\"]")'), null)
+      await go(runPath, 'Access unavailable')
+      await form('logout')
+      await text('h1', 'Sign in')
+    }
 
-    await form('login', { email: multi, password: adminPassword })
-    await text('h1', 'Your account')
-    const beacon = await evaluate(`[...document.querySelectorAll('select[name=org] option')]
-      .find(option => option.value !== ${q(org)})?.value`)
-    assert(beacon, 'The test user has an admin membership in the other organization.')
-    await form('switch', { org: beacon })
-    await text('.details', 'Organization admin')
-    await go('evaluation-run/' + beacon + '/' + run, 'Access unavailable')
+    await form('login', { email: admin, password: adminPassword })
+    await text('.details', 'Platform super admin')
+    await go('evaluation-run/' + beacon + '/' + run, 'Switch organization')
+    await form('switch-document-org')
+    await text('h1', 'Access unavailable')
     assert.equal(await evaluate('document.querySelector("#evaluation-comparison")'), null)
     await form('logout')
     await text('h1', 'Sign in')
-    console.log('PASS dataset review, starting and monitoring a live comparison, measured results, run history, and tenant and employee access denial')
+    console.log('PASS platform evaluation access, benchmark results, and tenant, organization admin, and employee access denial')
   }
   await send('Page.enable')
   await send('Page.navigate', { url: frontend })

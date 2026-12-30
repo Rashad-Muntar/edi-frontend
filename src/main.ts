@@ -94,7 +94,7 @@ function frame(title: string, body: string, profile?: Profile): void {
             + nav('search/' + escape(adminOrg), 'Search') + nav('questions/' + escape(adminOrg), 'Ask a question')
             + nav('conversations/' + escape(adminOrg), 'Conversations') : ''}
         ${adminOrg && canManage(profile, adminOrg) ? nav('members/' + escape(adminOrg), 'Members') : ''}
-        ${workspace?.role === 'org_admin' && adminOrg ? nav('evaluations/' + escape(adminOrg), 'Evaluations') : ''}
+        ${profile.is_super_admin && adminOrg ? nav('evaluations/' + escape(adminOrg), 'Evaluations') : ''}
         ${profile.is_super_admin ? nav('organizations', 'Organizations') : ''}
       </nav><form data-action="logout" class="logout"><button class="quiet" type="submit">Sign out</button></form>`
       : `<nav aria-label="Account access">${nav('sign-in', 'Sign in')}</nav>`}
@@ -308,6 +308,7 @@ function organizationsPage(result: Page<Organization>, profile: Profile): string
         <button type="submit">Save organization</button>
       </form>
       ${org.is_active ? `<div class="org-actions"><a href="#members/${escape(org.id)}">Manage members</a>
+        <a href="#evaluations/${escape(org.id)}">Evaluations</a>
         <form data-action="switch" data-id="${escape(org.id)}"><button type="submit" class="quiet">Switch to organization</button></form></div>` : ''}
     </details>`).join('') || '<p>No organizations found.</p>'}
     ${paginate('organizations', result)}
@@ -901,17 +902,22 @@ async function render(): Promise<void> {
   let title = documentPage ? documentPages[page]
     : page === 'organizations' ? 'Organizations' : page === 'members' ? 'Members' : 'Invitations'
   const detailRoute = ['document', 'document-access', 'document-delete', 'processing-job', 'conversation', 'evaluation-run'].includes(page)
-  const adminDocumentPage = ['document-access', 'processing', 'processing-job', 'evaluations', 'evaluation-dataset', 'evaluation-run'].includes(page)
-  const validDocumentRoute = documentPage && uuid.test(org) && membership &&
+  const evaluationPage = ['evaluations', 'evaluation-dataset', 'evaluation-run'].includes(page)
+  const adminDocumentPage = ['document-access', 'processing', 'processing-job'].includes(page)
+  const validEvaluationRoute = evaluationPage && profile.is_super_admin && uuid.test(org) &&
+    (!detailRoute || uuid.test(documentId))
+  const validDocumentRoute = documentPage && !evaluationPage && uuid.test(org) && membership &&
     (!detailRoute || uuid.test(documentId)) && (!adminDocumentPage || isDocumentAdmin)
   const validOrgRoute = (page === 'members' || page === 'invitations') && uuid.test(org) && canManage(profile, org)
-  if (!(page === 'organizations' ? profile.is_super_admin : validDocumentRoute || validOrgRoute)) {
+  if (!(page === 'organizations' ? profile.is_super_admin : validEvaluationRoute || validDocumentRoute || validOrgRoute)) {
     frame('Access unavailable', '<p>This page is unavailable for your account.</p><a href="#account">Return to account</a>', profile)
     return
   }
-  if (validDocumentRoute && membership && org !== profile.active_organization_id) {
-    frame('Switch organization', `<p>Open this page in <strong>${escape(membership.organization_name)}</strong>
-      as ${escape(roleName(membership.role).toLowerCase())}.</p>
+  if ((validEvaluationRoute || validDocumentRoute) && org !== profile.active_organization_id) {
+    const context = validEvaluationRoute ? 'Select this organization to view its benchmark runs.' :
+      `Open this page in <strong>${escape(membership?.organization_name ?? '')}</strong>
+      as ${escape(roleName(membership?.role ?? null).toLowerCase())}.`
+    frame('Switch organization', `<p>${context}</p>
       <form data-action="switch-document-org" class="inline-form">
         <button type="submit">Switch and continue</button><a href="#account">Cancel</a>
       </form>`, profile)
@@ -923,7 +929,19 @@ async function render(): Promise<void> {
   const query = '?limit=' + pageSize + '&offset=' + offset
   try {
     let content: string
-    if (validDocumentRoute && membership) {
+    if (validEvaluationRoute) {
+      const organization = await api<Organization>(organizationPath(org))
+      if (page === 'evaluations') {
+        content = evaluationList(org, await listEvaluationRuns(org, offset, pageSize + 1), offset)
+      } else if (page === 'evaluation-dataset') {
+        content = evaluationDataset(org, await getEvaluationDataset(org))
+      } else {
+        const run = await getEvaluationRun(org, documentId)
+        content = evaluationRunPage(org, run)
+        if (id === renderId && evaluationActive(run)) followEvaluation(id, org, documentId)
+      }
+      content = `<p class="workspace-label">Organization: <strong>${escape(organization.name)}</strong></p>` + content
+    } else if (validDocumentRoute && membership) {
       const path = organizationPath(org) + '/documents'
       if (page === 'documents') {
         const value = params.get('status')
@@ -934,14 +952,6 @@ async function render(): Promise<void> {
         content = searchPage()
       } else if (page === 'questions') {
         content = questionPage()
-      } else if (page === 'evaluations') {
-        content = evaluationList(org, await listEvaluationRuns(org, offset, pageSize + 1), offset)
-      } else if (page === 'evaluation-dataset') {
-        content = evaluationDataset(org, await getEvaluationDataset(org))
-      } else if (page === 'evaluation-run') {
-        const run = await getEvaluationRun(org, documentId)
-        content = evaluationRunPage(org, run)
-        if (id === renderId && evaluationActive(run)) followEvaluation(id, org, documentId)
       } else if (page === 'conversations') {
         content = conversationList(org, await listConversations(org, offset, pageSize + 1))
       } else if (page === 'conversation') {
