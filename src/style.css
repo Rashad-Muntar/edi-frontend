@@ -151,3 +151,10 @@ details[open] > summary { margin-bottom: 14px; }
 .saved-turn h3, .saved-turn h4, .saved-turn h5 { margin: 0 0 8px; overflow-wrap: anywhere; }
 .saved-turn h3 { font-size: 1.05rem; }
 .saved-turn h4, .saved-turn h5 { font-size: 1rem; }
+
+.evaluation-cutoffs { display: flex; flex-wrap: wrap; gap: 10px 18px; margin: 12px 0; }
+.evaluation-progress { display: block; width: 100%; margin-bottom: 10px; accent-color: var(--accent); }
+.table-scroll { overflow-x: auto; }
+.evaluation-table { width: 100%; border-collapse: collapse; margin: 12px 0; text-align: left; }
+.evaluation-table th, .evaluation-table td { padding: 8px 11px; border-bottom: 1px solid var(--line); }
+#evaluation-configuration pre { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

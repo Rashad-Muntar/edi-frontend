@@ -1,11 +1,13 @@
 import './style.css'
 import {
   acceptInvitation, api, ApiError, askDocumentQuestion, currentProfile, loadProfile, refresh,
-  getConversation, listConversations, previewInvitation, rejectInvitation, saveConversationQuestion,
+  getConversation, getEvaluationDataset, getEvaluationRun, listConversations, listEvaluationRuns,
+  previewInvitation, rejectInvitation, saveConversationQuestion, startEvaluationRun,
   searchDocuments, signIn, signOut, startConversation, switchOrganization,
 } from './api'
 import type {
-  ConversationHistory, ConversationPage, ConversationSummary, Invitation, InvitationPreview,
+  ConversationHistory, ConversationPage, ConversationSummary, EvaluationDataset, EvaluationDetail,
+  EvaluationRun, Invitation, InvitationPreview,
   Member, Organization, Page, Profile, QuestionAnswer, Role, SearchHit, SearchMode,
 } from './api'
 
@@ -92,6 +94,7 @@ function frame(title: string, body: string, profile?: Profile): void {
             + nav('search/' + escape(adminOrg), 'Search') + nav('questions/' + escape(adminOrg), 'Ask a question')
             + nav('conversations/' + escape(adminOrg), 'Conversations') : ''}
         ${adminOrg && canManage(profile, adminOrg) ? nav('members/' + escape(adminOrg), 'Members') : ''}
+        ${workspace?.role === 'org_admin' && adminOrg ? nav('evaluations/' + escape(adminOrg), 'Evaluations') : ''}
         ${profile.is_super_admin ? nav('organizations', 'Organizations') : ''}
       </nav><form data-action="logout" class="logout"><button class="quiet" type="submit">Sign out</button></form>`
       : `<nav aria-label="Account access">${nav('sign-in', 'Sign in')}</nav>`}
@@ -700,9 +703,167 @@ function conversationPage(org: string, history: ConversationHistory): string {
       ${historyPagination('conversation/' + scope + '/' + escape(history.id), history, 'Saved question pages')}
     </section>`
 }
+const evaluationStatuses = { queued: 'Queued', running: 'Running', completed: 'Completed', failed: 'Failed' }
+
+function evaluationActive(run: EvaluationRun): boolean {
+  return run.status === 'queued' || run.status === 'running'
+}
+
+function evaluationStatus(run: EvaluationRun): string {
+  const color = run.status === 'completed' ? 'indexed' : run.status
+  return `<span class="document-state" data-status="${color}">${evaluationStatuses[run.status]}</span>`
+}
+
+function evaluationList(org: string, runs: EvaluationRun[], offset: number): string {
+  const path = 'evaluations/' + escape(org)
+  const active = runs.find(evaluationActive)
+  return `<p><a href="#evaluation-dataset/${escape(org)}">Review benchmark dataset</a></p>
+    <section class="panel">
+      <h2>Start a benchmark</h2>
+      <form data-action="start-evaluation">
+        <fieldset class="evaluation-cutoffs"><legend>Retrieval cutoffs</legend>
+          ${[1, 2, 3, 4].map(k => `<label class="checkbox"><input type="checkbox" name="cutoff" value="${k}"${k === 3 ? '' : ' checked'}>Top ${k}</label>`).join('')}
+        </fieldset>
+        ${active ? `<p><a href="#evaluation-run/${escape(org)}/${escape(active.id)}">Monitor active run</a></p>` :
+          '<button type="submit">Start benchmark</button>'}
+      </form>
+    </section>
+    <section class="panel">
+      <div class="document-toolbar"><h2>Benchmark runs</h2><button type="button" data-reload class="quiet">Refresh runs</button></div>
+      ${runs.length ? `<ul class="document-list">${runs.slice(0, pageSize).map(run => `
+        <li class="document-row">
+          <div><a href="#evaluation-run/${escape(org)}/${escape(run.id)}">Run from ${escape(new Date(run.created_at).toLocaleString())}</a>
+            <p class="hint">${escape(run.dataset_version)}${run.failure_code ? ' · ' + escape(run.failure_code) : ''}</p></div>
+          ${evaluationStatus(run)}
+        </li>`).join('')}</ul>` : '<p>No benchmark runs on this page.</p>'}
+      ${historyPagination(path, { items: runs, offset, limit: pageSize + 1 }, 'Benchmark pages')}
+    </section>`
+}
+
+function evaluationDataset(org: string, dataset: EvaluationDataset): string {
+  const sample = new Set(dataset.human_review.sample)
+  return `<p><a href="#evaluations/${escape(org)}">Back to evaluations</a></p>
+    <section class="panel"><h2>${escape(dataset.version)}</h2>
+      <p>${dataset.documents.length} synthetic documents · ${dataset.questions.length} labeled questions</p>
+      <dl class="details"><div><dt>Fingerprint</dt><dd>${escape(dataset.digest)}</dd></div>
+        <div><dt>Human review</dt><dd>${escape(dataset.human_review.status)}</dd></div></dl>
+      <h3>Review sample</h3>
+      <ul class="document-list">${dataset.questions.filter(question => sample.has(question.id)).map(question => `
+        <li class="document-row"><div>${escape(question.question)}
+          <p class="hint">${escape(question.category)} · Expected: ${question.expected === 'answer' ? 'Answer' : 'Abstain'}</p></div></li>
+      `).join('')}</ul>
+    </section>`
+}
+
+function evaluationProgress(run: EvaluationDetail): string {
+  const counted = Object.values(run.summaries).reduce((total, strategy) => ({
+    completed: total.completed + strategy.completed,
+    failed: total.failed + strategy.failed,
+    pending: total.pending + strategy.pending,
+  }), { completed: 0, failed: 0, pending: 0 })
+  const total = counted.completed + counted.failed + counted.pending
+  return `<div class="document-toolbar"><h2>${evaluationStatus(run)}</h2>
+      <p>${counted.completed + counted.failed} of ${total} cases processed</p></div>
+    ${total ? `<progress class="evaluation-progress" aria-label="Cases processed" value="${counted.completed + counted.failed}" max="${total}"></progress>` : ''}
+    <p class="hint">${counted.completed} completed · ${counted.failed} failed · ${counted.pending} pending</p>
+    ${run.failure_code ? `<p class="error">Run failure: ${escape(run.failure_code)}</p>` : ''}`
+}
+
+function compareEvaluations(run: EvaluationDetail): string {
+  const strategies = Object.entries(run.configuration.strategies)
+  const row = (name: string, values: (number | null | undefined)[], format: (value: number) => string) =>
+    `<tr><th scope="row">${escape(name)}</th>${values.map(value =>
+      `<td>${value == null ? '—' : escape(format(value))}</td>`).join('')}</tr>`
+  const percent = (value: number) => new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 }).format(value)
+  const metric = (value: number) => new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)
+  const money = (value: number) => new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' }).format(value)
+  const scores: [string, keyof EvaluationDetail['summaries'][string], (value: number) => string][] = [
+    ['Cases completed', 'completed', metric], ['Cases failed', 'failed', metric], ['Cases pending', 'pending', metric],
+    ['Answer correctness', 'correct', percent], ['Completeness', 'completeness', percent],
+    ['Faithfulness', 'faithful', percent], ['Citation validity', 'citation_validity', percent],
+    ['Correct abstention', 'abstention_correct', percent], ['Authorization checks passed', 'authorization_ok', percent],
+    ['Median latency (ms)', 'p50_latency_ms', metric], ['95th percentile latency (ms)', 'p95_latency_ms', metric],
+    ['Mean runner CPU time (ms)', 'runner_cpu_ms', metric], ['Mean input tokens', 'input_tokens', metric],
+    ['Mean output tokens', 'output_tokens', metric], ['Mean provider cost per query', 'provider_cost_usd', money],
+  ]
+  return `<h2>Strategy comparison</h2>
+    <p class="hint">Metrics summarize completed cases. A dash means the metric is unavailable.</p>
+    <div class="table-scroll"><table class="evaluation-table">
+      <thead><tr><th scope="col">Metric</th>${strategies.map(([key, info]) =>
+        `<th scope="col">${escape(key)}<br><span class="hint">${info.chunk_size} tokens · ${info.overlap} overlap</span></th>`).join('')}</tr></thead>
+      <tbody>
+      ${run.configuration.cutoffs.map(k => (
+        row('Precision at ' + k, strategies.map(([key]) => run.summaries[key]?.retrieval[String(k)]?.precision), percent) +
+        row('Recall at ' + k, strategies.map(([key]) => run.summaries[key]?.retrieval[String(k)]?.recall), percent)
+      )).join('')}
+      ${scores.map(([name, key, format]) => row(name, strategies.map(([strategy]) => {
+        const value = run.summaries[strategy]?.[key]
+        return typeof value === 'number' ? value : null
+      }), format)).join('')}
+      </tbody></table></div>
+    <p class="hint">${escape(run.configuration.cost_method)}</p>`
+}
+
+function evaluationCases(run: EvaluationDetail): string {
+  return `<summary>Case results (${run.cases.length})</summary>
+    <div class="table-scroll"><table class="evaluation-table">
+      <thead><tr><th scope="col">Strategy</th><th scope="col">Question</th><th scope="col">Status</th>
+        <th scope="col">Correct</th><th scope="col">Latency (ms)</th><th scope="col">Failure code</th></tr></thead>
+      <tbody>${run.cases.map(item => `<tr><td>${escape(item.strategy)}</td>
+        <th scope="row">${escape(item.question_id)}</th><td>${escape(item.status)}</td>
+        <td>${item.result?.correct === undefined ? '—' : item.result.correct ? 'Yes' : 'No'}</td>
+        <td>${item.result?.latency_ms == null ? '—' : Math.round(item.result.latency_ms)}</td>
+        <td>${escape(item.result?.failure_code ?? '—')}</td></tr>`).join('')}</tbody>
+    </table></div>`
+}
+
+function evaluationRunPage(org: string, run: EvaluationDetail): string {
+  return `<div class="document-toolbar">
+    <p><a href="#evaluations/${escape(org)}">Back to evaluations</a></p>
+    <button type="button" data-reload class="quiet">Refresh run</button>
+    </div>
+    <section class="panel" id="evaluation-progress">${evaluationProgress(run)}</section>
+    <section class="panel" id="evaluation-comparison">${compareEvaluations(run)}</section>
+    <details class="panel" id="evaluation-cases">${evaluationCases(run)}</details>
+    <details class="panel" id="evaluation-configuration"><summary>Run configuration</summary>
+      <p>Dataset ${escape(run.dataset_version)} · Configuration ${escape(run.config_version)}</p>
+      <pre>${escape(JSON.stringify(run.configuration, null, 2))}</pre>
+    </details>`
+}
+
+function followEvaluation(id: number, org: string, runId: string): void {
+  statusTimer = window.setTimeout(async () => {
+    if (id !== renderId) return
+    if (busy || document.hidden) {
+      followEvaluation(id, org, runId)
+      return
+    }
+    try {
+      const run = await getEvaluationRun(org, runId)
+      if (id !== renderId) return
+      const elements = [
+        ['#evaluation-progress', evaluationProgress(run)],
+        ['#evaluation-comparison', compareEvaluations(run)],
+        ['#evaluation-cases', evaluationCases(run)],
+      ] as const
+      for (const [selector, html] of elements) {
+        const element = root.querySelector(selector)
+        if (element) element.innerHTML = html
+      }
+      const configuration = root.querySelector('#evaluation-configuration pre')
+      if (configuration) configuration.textContent = JSON.stringify(run.configuration, null, 2)
+      if (evaluationActive(run)) followEvaluation(id, org, runId)
+    } catch (error) {
+      if (id !== renderId) return
+      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) void render()
+      else showError(error)
+    }
+  }, 10000)
+}
 const documentPages: Record<string, string> = {
   documents: 'Documents', 'document-upload': 'Upload document', search: 'Search documents', questions: 'Ask a question',
   conversations: 'Conversations', conversation: 'Conversation',
+  evaluations: 'Evaluations', 'evaluation-dataset': 'Benchmark dataset', 'evaluation-run': 'Benchmark run',
   document: 'Document details', 'document-access': 'Document access',
   'document-delete': 'Confirm deletion', processing: 'Processing jobs', 'processing-job': 'Processing job',
 }
@@ -739,8 +900,8 @@ async function render(): Promise<void> {
   const isDocumentAdmin = membership?.role === 'org_admin'
   let title = documentPage ? documentPages[page]
     : page === 'organizations' ? 'Organizations' : page === 'members' ? 'Members' : 'Invitations'
-  const detailRoute = ['document', 'document-access', 'document-delete', 'processing-job', 'conversation'].includes(page)
-  const adminDocumentPage = ['document-access', 'processing', 'processing-job'].includes(page)
+  const detailRoute = ['document', 'document-access', 'document-delete', 'processing-job', 'conversation', 'evaluation-run'].includes(page)
+  const adminDocumentPage = ['document-access', 'processing', 'processing-job', 'evaluations', 'evaluation-dataset', 'evaluation-run'].includes(page)
   const validDocumentRoute = documentPage && uuid.test(org) && membership &&
     (!detailRoute || uuid.test(documentId)) && (!adminDocumentPage || isDocumentAdmin)
   const validOrgRoute = (page === 'members' || page === 'invitations') && uuid.test(org) && canManage(profile, org)
@@ -773,6 +934,14 @@ async function render(): Promise<void> {
         content = searchPage()
       } else if (page === 'questions') {
         content = questionPage()
+      } else if (page === 'evaluations') {
+        content = evaluationList(org, await listEvaluationRuns(org, offset, pageSize + 1), offset)
+      } else if (page === 'evaluation-dataset') {
+        content = evaluationDataset(org, await getEvaluationDataset(org))
+      } else if (page === 'evaluation-run') {
+        const run = await getEvaluationRun(org, documentId)
+        content = evaluationRunPage(org, run)
+        if (id === renderId && evaluationActive(run)) followEvaluation(id, org, documentId)
       } else if (page === 'conversations') {
         content = conversationList(org, await listConversations(org, offset, pageSize + 1))
       } else if (page === 'conversation') {
@@ -839,6 +1008,11 @@ async function render(): Promise<void> {
       void render()
       return
     }
+    if (page.startsWith('evaluation') && error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+      frame('Access unavailable', `<p>This evaluation is unavailable in the selected organization.</p>
+        <a href="#evaluations/${escape(org)}">Back to evaluations</a>`, currentProfile())
+      return
+    }
     if ((page === 'conversation' || page === 'conversations') &&
         error instanceof ApiError && (error.status === 403 || error.status === 404)) {
       frame('Access unavailable', `<p>This conversation page is unavailable in the selected organization.</p>
@@ -885,6 +1059,15 @@ async function submit(form: HTMLFormElement): Promise<void> {
   let next = ''
   try {
     switch (action) {
+      case 'start-evaluation': {
+        const cutoffs = data.getAll('cutoff').map(Number)
+        if (!cutoffs.length) throw new Error('Select at least one retrieval cutoff.')
+        const run = await startEvaluationRun(org, cutoffs)
+        if (renderAtStart === renderId && renderedHash === location.hash) {
+          next = 'evaluation-run/' + org + '/' + run.id
+        }
+        break
+      }
       case 'start-conversation': {
         const conversation = await startConversation(org)
         if (renderAtStart === renderId && renderedHash === location.hash) {

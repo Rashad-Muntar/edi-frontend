@@ -254,12 +254,12 @@ function conversationsPath(org: string): string {
   return '/organizations/' + encodeURIComponent(org) + '/conversations'
 }
 
-function conversationQuery(offset: number, limit: number): string {
+function paginationQuery(offset: number, limit: number): string {
   return '?limit=' + limit + '&offset=' + offset
 }
 
 export function listConversations(org: string, offset: number, limit: number): Promise<ConversationPage<ConversationSummary>> {
-  return api(conversationsPath(org) + conversationQuery(offset, limit))
+  return api(conversationsPath(org) + paginationQuery(offset, limit))
 }
 
 export function startConversation(org: string): Promise<ConversationSummary> {
@@ -267,9 +267,97 @@ export function startConversation(org: string): Promise<ConversationSummary> {
 }
 
 export function getConversation(org: string, id: string, offset: number, limit: number): Promise<ConversationHistory> {
-  return api(conversationsPath(org) + '/' + encodeURIComponent(id) + conversationQuery(offset, limit))
+  return api(conversationsPath(org) + '/' + encodeURIComponent(id) + paginationQuery(offset, limit))
 }
 
 export function saveConversationQuestion(org: string, id: string, question: string): Promise<SavedTurn> {
   return api(conversationsPath(org) + '/' + encodeURIComponent(id) + '/questions', 'POST', { question })
+}
+
+export interface EvaluationDataset {
+  version: string
+  digest: string
+  documents: { id: string; title: string; restricted: boolean }[]
+  questions: {
+    id: string
+    question: string
+    category: string
+    difficulty: string
+    expected: 'answer' | 'abstain'
+  }[]
+  human_review: { status: string; sample: string[] }
+}
+
+export interface EvaluationRun {
+  id: string
+  status: 'queued' | 'running' | 'completed' | 'failed'
+  failure_code: string | null
+  dataset_version: string
+  config_version: string
+  created_at: string
+  configuration: {
+    cutoffs: number[]
+    strategies: Record<string, { chunk_size: number; overlap: number; indexed_chunks?: number }>
+    embedding: { model: string; revision: string; dimensions: number; device: string }
+    generation: {
+      model: string
+      digest?: string
+      quantization?: string | null
+      loaded_model_bytes?: number | null
+      vram_bytes?: number | null
+    }
+    runner?: { platform: string; logical_cpus: number | null; python: string }
+    dataset_digest: string
+    cost_method: string
+    scoring: string
+  }
+}
+
+type EvaluationMetric = 'correct' | 'completeness' | 'faithful' | 'citation_validity' |
+  'abstention_correct' | 'authorization_ok' | 'input_tokens' | 'output_tokens' |
+  'runner_cpu_ms' | 'provider_cost_usd' | 'p50_latency_ms' | 'p95_latency_ms'
+
+interface EvaluationSummary extends Record<EvaluationMetric, number | null> {
+  retrieval: Record<string, { precision: number | null; recall: number | null }>
+  completed: number
+  failed: number
+  pending: number
+}
+
+export interface EvaluationCase {
+  strategy: string
+  question_id: string
+  status: 'pending' | 'completed' | 'failed'
+  result: {
+    correct?: boolean
+    latency_ms?: number
+    retrieval_ms?: number
+    answer_stage_ms?: number
+    failure_code?: string
+  } | null
+}
+
+export interface EvaluationDetail extends EvaluationRun {
+  summaries: Record<string, EvaluationSummary>
+  cases: EvaluationCase[]
+}
+
+function evaluationsPath(org: string): string {
+  return '/organizations/' + encodeURIComponent(org) + '/evaluations'
+}
+
+export function getEvaluationDataset(org: string): Promise<EvaluationDataset> {
+  return api(evaluationsPath(org) + '/dataset')
+}
+
+export function listEvaluationRuns(org: string, offset: number, limit: number): Promise<EvaluationRun[]> {
+  return api(evaluationsPath(org) + '/runs' + paginationQuery(offset, limit))
+}
+
+export function startEvaluationRun(org: string, cutoffs: number[]): Promise<{ id: string }> {
+  return api(evaluationsPath(org) + '/runs', 'POST', { cutoffs })
+}
+
+export function getEvaluationRun(org: string, id: string): Promise<EvaluationDetail> {
+  return api(evaluationsPath(org) + '/runs/' + encodeURIComponent(id))
 }

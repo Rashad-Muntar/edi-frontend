@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, unlink } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -609,10 +609,82 @@ try {
       assert.equal((await fetch(apiBase + '/auth/logout', { method: 'POST', headers })).status, 204)
     }
   }
+  async function evaluationJourney() {
+    const employee = process.env.EDI_SMOKE_DOCUMENT_READER_EMAIL
+    const multi = process.env.EDI_SMOKE_MULTI_ORG_EMAIL
+    assert(employee && multi, 'Set the employee and multi-organization test emails.')
+    await form('login', { email: admin, password: adminPassword })
+    await text('.details', 'Organization admin')
+    const dashboard = await evaluate('document.querySelector("nav a[href^=\\"#evaluations/\\"]").getAttribute("href").slice(1)')
+    const org = dashboard.split('/')[1]
+
+    await go('evaluation-dataset/' + org, 'Benchmark dataset')
+    await text('main', 'synthetic-insurance-v1')
+    await text('main', '100 labeled questions')
+    await text('main', 'Review sample')
+    let run
+    let runPath
+    if (process.env.EDI_SMOKE_EVALUATION_EXISTING_RUN) {
+      const saved = JSON.parse(await readFile(process.env.EDI_SMOKE_EVALUATION_RUN_FILE, 'utf8'))
+      assert.equal(saved.org, org)
+      run = saved.run
+      runPath = 'evaluation-run/' + org + '/' + run
+      await go(runPath, 'Benchmark run')
+    } else {
+      await go(dashboard, 'Evaluations')
+      await form('start-evaluation')
+      await text('h1', 'Benchmark run')
+      await text('#evaluation-progress', '0 of 200 cases processed')
+      runPath = await evaluate('location.hash.slice(1)')
+      run = runPath.split('/').at(-1)
+      await writeFile(process.env.EDI_SMOKE_EVALUATION_RUN_FILE, JSON.stringify({ org, run }))
+      console.log('Started benchmark run ' + run + ' on the existing backend.')
+    }
+    await text('#evaluation-comparison', '192-32')
+    await text('#evaluation-comparison', '96-16')
+    await text('#evaluation-comparison', 'Precision at 1')
+    await until(() => evaluate(`(() => {
+      const row = [...document.querySelectorAll('#evaluation-comparison tbody tr')]
+        .find(item => item.cells[0].textContent === 'Cases completed')
+      const failure = document.querySelector('#evaluation-progress .error')
+      return failure ? failure.textContent : row && [...row.cells].slice(1).some(cell => Number(cell.textContent) > 0)
+    })()`), 'measured results in the strategy comparison', 1500).then(result => assert.equal(result, true))
+    await text('#evaluation-comparison', 'Citation validity')
+    await text('#evaluation-comparison', '95th percentile latency')
+    await text('#evaluation-cases summary', 'Case results (200)')
+    await go(dashboard, 'Evaluations')
+    await until(() => evaluate(`!!document.querySelector(${q('[href="#' + runPath + '"]')})`), 'run listed in dashboard')
+    await go(runPath, 'Benchmark run')
+    await text('#evaluation-comparison', 'Strategy comparison')
+    await form('logout')
+    await text('h1', 'Sign in')
+
+    await form('login', { email: employee, password: adminPassword })
+    await text('.details', 'Employee')
+    await go(dashboard, 'Access unavailable')
+    assert.equal(await evaluate('document.querySelector("[data-action=start-evaluation]")'), null)
+    await form('logout')
+    await text('h1', 'Sign in')
+
+    await form('login', { email: multi, password: adminPassword })
+    await text('h1', 'Your account')
+    const beacon = await evaluate(`[...document.querySelectorAll('select[name=org] option')]
+      .find(option => option.value !== ${q(org)})?.value`)
+    assert(beacon, 'The test user has an admin membership in the other organization.')
+    await form('switch', { org: beacon })
+    await text('.details', 'Organization admin')
+    await go('evaluation-run/' + beacon + '/' + run, 'Access unavailable')
+    assert.equal(await evaluate('document.querySelector("#evaluation-comparison")'), null)
+    await form('logout')
+    await text('h1', 'Sign in')
+    console.log('PASS dataset review, starting and monitoring a live comparison, measured results, run history, and tenant and employee access denial')
+  }
   await send('Page.enable')
   await send('Page.navigate', { url: frontend })
   await text('h1', 'Sign in')
-  if (process.env.EDI_SMOKE_HISTORY_FIXTURES) {
+  if (process.env.EDI_SMOKE_EVALUATION_RUN_FILE) {
+    await evaluationJourney()
+  } else if (process.env.EDI_SMOKE_HISTORY_FIXTURES) {
     await conversationJourney()
   } else if (process.env.EDI_SMOKE_ANSWER_FIXTURES) {
     await questionJourney()
