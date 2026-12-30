@@ -1,9 +1,13 @@
 import './style.css'
 import {
   acceptInvitation, api, ApiError, askDocumentQuestion, currentProfile, loadProfile, refresh,
-  previewInvitation, rejectInvitation, searchDocuments, signIn, signOut, switchOrganization,
+  getConversation, listConversations, previewInvitation, rejectInvitation, saveConversationQuestion,
+  searchDocuments, signIn, signOut, startConversation, switchOrganization,
 } from './api'
-import type { Invitation, InvitationPreview, Member, Organization, Page, Profile, QuestionAnswer, Role, SearchHit, SearchMode } from './api'
+import type {
+  ConversationHistory, ConversationPage, ConversationSummary, Invitation, InvitationPreview,
+  Member, Organization, Page, Profile, QuestionAnswer, Role, SearchHit, SearchMode,
+} from './api'
 
 const root = document.querySelector<HTMLElement>('#app')!
 const pageSize = 20
@@ -85,7 +89,8 @@ function frame(title: string, body: string, profile?: Profile): void {
         ${nav('account', 'Account')}
         ${adminOrg && profile.memberships.some(item => item.organization_id === adminOrg)
           ? nav('documents/' + escape(adminOrg), 'Documents')
-            + nav('search/' + escape(adminOrg), 'Search') + nav('questions/' + escape(adminOrg), 'Ask a question') : ''}
+            + nav('search/' + escape(adminOrg), 'Search') + nav('questions/' + escape(adminOrg), 'Ask a question')
+            + nav('conversations/' + escape(adminOrg), 'Conversations') : ''}
         ${adminOrg && canManage(profile, adminOrg) ? nav('members/' + escape(adminOrg), 'Members') : ''}
         ${profile.is_super_admin ? nav('organizations', 'Organizations') : ''}
       </nav><form data-action="logout" class="logout"><button class="quiet" type="submit">Sign out</button></form>`
@@ -610,34 +615,41 @@ function searchResults(org: string, hits: SearchHit[]): string {
 function isSearchMode(value: string): value is SearchMode {
   return value === 'keyword' || value === 'semantic' || value === 'hybrid'
 }
-function questionPage(): string {
+function questionForm(saved = false): string {
   return `<section class="panel question-panel">
-    <form data-action="ask-document-question">
+    <form data-action="${saved ? 'save-conversation-question' : 'ask-document-question'}">
       <fieldset class="question-fields">
         <legend class="visually-hidden">Ask about documents</legend>
         <label>Question<textarea name="question" maxlength="512" rows="3" required
           aria-describedby="question-help"></textarea></label>
         <p id="question-help" class="hint">Ask about documents you can access in this organization.</p>
-        <button type="submit">Ask question</button>
+        <button type="submit">${saved ? 'Ask and save' : 'Ask question'}</button>
       </fieldset>
     </form>
-  </section>
-  <div id="question-result" aria-live="polite"></div>`
+  </section>`
 }
 
-function questionResult(org: string, response: QuestionAnswer): string {
+function questionPage(): string {
+  return questionForm() + '<div id="question-result" aria-live="polite"></div>'
+}
+
+function questionResult(org: string, response: QuestionAnswer, turnId?: string): string {
+  const heading = turnId ? 'h4' : 'h2'
+  const sourceHeading = turnId ? 'h5' : 'h3'
+  const answerId = turnId ? 'answer-' + escape(turnId) : 'answer-title'
+  const sourcesId = turnId ? 'sources-' + escape(turnId) : 'citations-title'
   if (response.status === 'insufficient_evidence') {
-    return `<section class="panel" aria-labelledby="answer-title">
-      <h2 id="answer-title">Insufficient evidence</h2>
+    return `<section class="panel" aria-labelledby="${answerId}">
+      <${heading} id="${answerId}">Insufficient evidence</${heading}>
       <p>${escape(response.answer)}</p>
     </section>`
   }
-  return `<section class="panel" aria-labelledby="answer-title">
-    <h2 id="answer-title">Answer</h2>
+  return `<section class="panel" aria-labelledby="${answerId}">
+    <${heading} id="${answerId}">Answer</${heading}>
     <p class="hint">AI-selected excerpts from the cited documents</p>
     <p class="answer-text">${escape(response.answer)}</p>
-    <h3 id="citations-title">Source citations</h3>
-    <ol class="answer-sources" aria-labelledby="citations-title">${response.citations.map(citation => `
+    <${sourceHeading} id="${sourcesId}">Source citations</${sourceHeading}>
+    <ol class="answer-sources" aria-labelledby="${sourcesId}">${response.citations.map(citation => `
       <li class="answer-source">
         <a href="#document/${escape(org)}/${escape(citation.document_id)}">${escape(citation.filename ?? 'Source document')}</a>
         <p class="hint">${citation.page_number == null ? 'Text block ' + citation.source_position : 'Page ' + citation.page_number}</p>
@@ -645,8 +657,52 @@ function questionResult(org: string, response: QuestionAnswer): string {
       </li>`).join('')}</ol>
   </section>`
 }
+
+function historyPagination<T>(path: string, page: ConversationPage<T>, label: string): string {
+  const older = page.items.length > pageSize
+  if (page.offset === 0 && !older) return ''
+  return `<nav class="pagination" aria-label="${label}">
+    ${page.offset > 0 ? `<a href="#${path}?offset=${Math.max(0, page.offset - pageSize)}">Newer</a>` : ''}
+    ${older ? `<a href="#${path}?offset=${page.offset + pageSize}">Older</a>` : ''}
+  </nav>`
+}
+
+function conversationList(org: string, page: ConversationPage<ConversationSummary>): string {
+  const scope = escape(org)
+  return `<section class="panel">
+    <form data-action="start-conversation"><button type="submit">Start conversation</button></form>
+    ${page.items.length ? `<ul class="conversation-list">${page.items.slice(0, pageSize).map(item => `
+      <li><a href="#conversation/${scope}/${escape(item.id)}">Conversation from
+        <time datetime="${escape(item.created_at)}">${escape(new Date(item.created_at).toLocaleString())}</time>
+      </a></li>`).join('')}</ul>` : '<p class="document-empty">No conversations on this page.</p>'}
+    ${historyPagination('conversations/' + scope, page, 'Conversation pages')}
+  </section>`
+}
+
+function conversationPage(org: string, history: ConversationHistory): string {
+  const date = escape(new Date(history.created_at).toLocaleString())
+  const scope = escape(org)
+  return `<div class="document-toolbar">
+      <p><a href="#conversations/${scope}">Back to conversations</a></p>
+      <button type="button" data-reload class="quiet">Refresh history</button>
+    </div>
+    <p class="muted">Started ${date}</p>
+    ${questionForm(true)}
+    <section aria-labelledby="history-title">
+      <h2 id="history-title">Saved questions</h2>
+      ${history.items.length ? `<ol class="saved-turns">${history.items.slice(0, pageSize).map(turn => `
+        <li class="saved-turn">
+          <h3>${escape(turn.question)}</h3>
+          <p class="hint"><time datetime="${escape(turn.created_at)}">${escape(new Date(turn.created_at).toLocaleString())}</time></p>
+          ${turn.response ? questionResult(org, turn.response, turn.id) :
+            '<section class="panel"><h4>Saved answer unavailable</h4><p>The original evidence is no longer accessible or has changed.</p></section>'}
+        </li>`).join('')}</ol>` : '<p>No saved questions on this page.</p>'}
+      ${historyPagination('conversation/' + scope + '/' + escape(history.id), history, 'Saved question pages')}
+    </section>`
+}
 const documentPages: Record<string, string> = {
   documents: 'Documents', 'document-upload': 'Upload document', search: 'Search documents', questions: 'Ask a question',
+  conversations: 'Conversations', conversation: 'Conversation',
   document: 'Document details', 'document-access': 'Document access',
   'document-delete': 'Confirm deletion', processing: 'Processing jobs', 'processing-job': 'Processing job',
 }
@@ -683,7 +739,7 @@ async function render(): Promise<void> {
   const isDocumentAdmin = membership?.role === 'org_admin'
   let title = documentPage ? documentPages[page]
     : page === 'organizations' ? 'Organizations' : page === 'members' ? 'Members' : 'Invitations'
-  const detailRoute = ['document', 'document-access', 'document-delete', 'processing-job'].includes(page)
+  const detailRoute = ['document', 'document-access', 'document-delete', 'processing-job', 'conversation'].includes(page)
   const adminDocumentPage = ['document-access', 'processing', 'processing-job'].includes(page)
   const validDocumentRoute = documentPage && uuid.test(org) && membership &&
     (!detailRoute || uuid.test(documentId)) && (!adminDocumentPage || isDocumentAdmin)
@@ -717,6 +773,10 @@ async function render(): Promise<void> {
         content = searchPage()
       } else if (page === 'questions') {
         content = questionPage()
+      } else if (page === 'conversations') {
+        content = conversationList(org, await listConversations(org, offset, pageSize + 1))
+      } else if (page === 'conversation') {
+        content = conversationPage(org, await getConversation(org, documentId, offset, pageSize + 1))
       } else if (page === 'document-upload') {
         content = documentUpload(org, membership.organization_name)
       } else if (page === 'processing') {
@@ -779,11 +839,18 @@ async function render(): Promise<void> {
       void render()
       return
     }
+    if ((page === 'conversation' || page === 'conversations') &&
+        error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+      frame('Access unavailable', `<p>This conversation page is unavailable in the selected organization.</p>
+        <a href="#conversations/${escape(org)}">Back to conversations</a>`, currentProfile())
+      return
+    }
     if (documentPage && error instanceof ApiError && (error.status === 403 || error.status === 404)) {
       frame('Access unavailable', `<p>This document page is unavailable in the selected organization.</p>
         <a href="#documents/${escape(org)}">Back to documents</a>`, currentProfile())
       return
     }
+    notice = pendingNotice
     frame(title, '<button type="button" data-reload>Try again</button>', currentProfile())
     showError(error)
   }
@@ -818,6 +885,33 @@ async function submit(form: HTMLFormElement): Promise<void> {
   let next = ''
   try {
     switch (action) {
+      case 'start-conversation': {
+        const conversation = await startConversation(org)
+        if (renderAtStart === renderId && renderedHash === location.hash) {
+          next = 'conversation/' + org + '/' + conversation.id
+        }
+        break
+      }
+      case 'save-conversation-question': {
+        const question = field('question').trim()
+        if (!question || Array.from(question).length > 512) {
+          throw new Error('Enter a question between 1 and 512 characters.')
+        }
+        const fields = form.querySelector('fieldset')
+        const status = root.querySelector('#status')
+        if (fields) fields.disabled = true
+        if (status) status.textContent = 'Finding supporting evidence…'
+        try {
+          await saveConversationQuestion(org, documentId, question)
+          if (renderAtStart === renderId && renderedHash === location.hash) {
+            notice = 'Question saved.'
+            next = 'conversation/' + org + '/' + documentId
+          }
+        } finally {
+          if (fields) fields.disabled = false
+        }
+        break
+      }
       case 'ask-document-question': {
         const question = field('question').trim()
         const result = root.querySelector('#question-result')
@@ -1042,6 +1136,7 @@ async function submit(form: HTMLFormElement): Promise<void> {
       } else {
         if (error instanceof ApiError && (
           (action === 'delete-document' && error.code === 'DOCUMENT_STORAGE_UNAVAILABLE') ||
+          (action === 'save-conversation-question' && [403, 404].includes(error.status)) ||
           ((action === 'retry-job' || action === 'reprocess-job') && [409, 503].includes(error.status))
         )) {
           busy = false

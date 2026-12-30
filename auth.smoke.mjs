@@ -499,10 +499,122 @@ try {
     await logout()
     console.log('PASS real question answers, PDF and DOCX citations, grant and revoke, abstention, and tenant switching')
   }
+  async function conversationJourney() {
+    const { acme } = JSON.parse(await readFile(process.env.EDI_SMOKE_HISTORY_FIXTURES, 'utf8'))
+    const multi = process.env.EDI_SMOKE_MULTI_ORG_EMAIL
+    assert(multi, 'Set the multi-organization smoke test email.')
+    const question = 'What is the roof damage deductible?'
+    const apiBase = process.env.EDI_SMOKE_API_URL ?? frontend + '/api/v1'
+
+    async function logout() {
+      await form('logout')
+      await text('h1', 'Sign in')
+    }
+
+    const adminLogin = await fetch(apiBase + '/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: admin, password: adminPassword }),
+    })
+    assert.equal(adminLogin.status, 200)
+    const { access_token } = await adminLogin.json()
+    const headers = { Authorization: 'Bearer ' + access_token }
+
+    try {
+      await form('login', { email: multi, password: adminPassword })
+      await text('h1', 'Your account')
+      await form('switch', { org: acme.org })
+      await text('#status', 'Active organization updated.')
+      const beacon = await evaluate(`[...document.querySelectorAll('select[name=org] option')]
+        .find(option => option.value !== ${q(acme.org)})?.value`)
+      assert(beacon, 'The fixture owner has two organization memberships.')
+      const membersUrl = apiBase + '/organizations/' + acme.org + '/users'
+      const members = await fetch(membersUrl, { headers })
+      assert.equal(members.status, 200)
+      const body = await members.json()
+      const grantee = body.items.find(member => member.email === multi)
+      assert(grantee, 'The history owner is an active member of Acme.')
+      const grant = apiBase + '/organizations/' + acme.org + '/documents/' + acme.id +
+        '/permissions/' + grantee.user_id
+
+      const listing = 'conversations/' + acme.org
+      await go(listing, 'Conversations')
+      await form('start-conversation')
+      await text('h1', 'Conversation')
+      await text('main', 'No saved questions')
+      const path = await evaluate('location.hash.slice(1)')
+      const conversationId = path.split('/').at(-1)
+
+      await form('save-conversation-question', { question })
+      await text('#status', 'Question saved.')
+      await text('.saved-turn h4', 'Insufficient evidence')
+      assert.equal(await evaluate('document.querySelector(".answer-sources")'), null)
+
+      assert.equal((await fetch(grant, { method: 'PUT', headers })).status, 204)
+      await form('save-conversation-question', { question })
+      await until(() => evaluate('!!document.querySelector(".saved-turn .answer-sources") || !document.querySelector("#error")?.hidden'), 'saved cited answer', 1800)
+      await text('.saved-turn .answer-text', '$750')
+      await text('.saved-turn .answer-source', 'Page 1')
+      const citation = await evaluate('document.querySelector(".saved-turn .answer-source a").getAttribute("href")')
+      assert.equal(citation, '#document/' + acme.org + '/' + acme.id)
+      await evaluate('document.querySelector(".saved-turn .answer-source a").click()')
+      await text('h2', acme.filename)
+
+      await go(listing, 'Conversations')
+      const row = '[href="#' + path + '"]'
+      await until(() => evaluate(`!!document.querySelector(${q(row)})`), 'saved conversation in list')
+      await evaluate(`document.querySelector(${q(row)}).click()`)
+      await text('.saved-turn .answer-text', '$750')
+      await evaluate('document.querySelector(".saved-turns").setAttribute("data-before-reload", "")')
+      await send('Page.reload')
+      await text('.saved-turns:not([data-before-reload]) .answer-text', '$750')
+      const ids = await evaluate('[...document.querySelectorAll(".saved-turn [id]")].map(node => node.id)')
+      assert(ids.length > 0 && new Set(ids).size === ids.length, 'Saved answers and citations have unique heading IDs.')
+
+      assert.equal((await fetch(grant, { method: 'DELETE', headers })).status, 204)
+      await until(() => evaluate(`(() => {
+        const refresh = document.querySelector('[data-reload]')
+        if (refresh?.textContent !== 'Refresh history') return false
+        refresh.click()
+        return true
+      })()`), 'history refresh control')
+      await text('.saved-turn h4', 'Saved answer unavailable')
+      assert(await evaluate('[...document.querySelectorAll(".saved-turn h4")].some(item => item.textContent === "Insufficient evidence")'))
+      assert.equal(await evaluate('document.querySelector(".answer-sources")'), null)
+      assert.equal(await evaluate('document.querySelector(".saved-turns").textContent.includes("$750")'), false)
+
+      assert.equal((await fetch(grant, { method: 'PUT', headers })).status, 204)
+      await evaluate('document.querySelector(".saved-turns").setAttribute("data-before-reload", "")')
+      await send('Page.reload')
+      await text('.saved-turns:not([data-before-reload]) .answer-text', '$750')
+      assert.equal((await fetch(grant, { method: 'DELETE', headers })).status, 204)
+
+      const wrongTenant = 'conversation/' + beacon + '/' + conversationId
+      await go(wrongTenant, 'Switch organization')
+      await form('switch-document-org')
+      await text('h1', 'Access unavailable')
+      assert.equal(await evaluate('document.querySelector(".saved-turns")'), null)
+      await logout()
+
+      await form('login', { email: admin, password: adminPassword })
+      await text('.details', 'Organization admin')
+      await go(listing, 'Conversations')
+      await until(() => evaluate('!!document.querySelector("[data-action=start-conversation]")'), 'administrator conversation list')
+      assert.equal(await evaluate(`document.querySelector(${q(row)})`), null)
+      await go(path, 'Access unavailable')
+      assert.equal(await evaluate('document.querySelector(".saved-turns")'), null)
+      await logout()
+      console.log('PASS saved conversations, PDF citations, abstention, permission revocation and restoration, private ownership, and cross-tenant access denial')
+      console.log('Synthetic conversation: ' + conversationId)
+    } finally {
+      assert.equal((await fetch(apiBase + '/auth/logout', { method: 'POST', headers })).status, 204)
+    }
+  }
   await send('Page.enable')
   await send('Page.navigate', { url: frontend })
   await text('h1', 'Sign in')
-  if (process.env.EDI_SMOKE_ANSWER_FIXTURES) {
+  if (process.env.EDI_SMOKE_HISTORY_FIXTURES) {
+    await conversationJourney()
+  } else if (process.env.EDI_SMOKE_ANSWER_FIXTURES) {
     await questionJourney()
   } else if (process.env.EDI_SMOKE_SEARCH_FIXTURES) {
     await searchJourney()

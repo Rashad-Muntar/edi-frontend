@@ -144,3 +144,10 @@ details[open] > summary { margin-bottom: 14px; }
 .answer-source a { font-weight: 650; overflow-wrap: anywhere; }
 .answer-source .hint { margin: 4px 0 6px; }
 .answer-source blockquote { margin: 0; padding-left: 12px; border-left: 2px solid var(--line); }
+
+.conversation-list, .saved-turns { list-style: none; margin: 14px 0; padding: 0; }
+.conversation-list li { padding: 13px 0; border-top: 1px solid var(--line); }
+.saved-turn { padding: 16px 0; border-top: 1px solid var(--line); }
+.saved-turn h3, .saved-turn h4, .saved-turn h5 { margin: 0 0 8px; overflow-wrap: anywhere; }
+.saved-turn h3 { font-size: 1.05rem; }
+.saved-turn h4, .saved-turn h5 { font-size: 1rem; }

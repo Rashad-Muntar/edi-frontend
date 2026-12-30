@@ -229,3 +229,47 @@ export interface QuestionAnswer {
 export function askDocumentQuestion(org: string, question: string): Promise<QuestionAnswer> {
   return api('/organizations/' + encodeURIComponent(org) + '/questions', 'POST', { question })
 }
+
+export interface ConversationSummary {
+  id: string
+  created_at: string
+}
+
+export interface SavedTurn {
+  id: string
+  question: string
+  created_at: string
+  response: QuestionAnswer | null
+}
+
+export interface ConversationPage<T> {
+  items: T[]
+  offset: number
+  limit: number
+}
+
+export type ConversationHistory = ConversationSummary & ConversationPage<SavedTurn>
+
+function conversationsPath(org: string): string {
+  return '/organizations/' + encodeURIComponent(org) + '/conversations'
+}
+
+function conversationQuery(offset: number, limit: number): string {
+  return '?limit=' + limit + '&offset=' + offset
+}
+
+export function listConversations(org: string, offset: number, limit: number): Promise<ConversationPage<ConversationSummary>> {
+  return api(conversationsPath(org) + conversationQuery(offset, limit))
+}
+
+export function startConversation(org: string): Promise<ConversationSummary> {
+  return api(conversationsPath(org), 'POST')
+}
+
+export function getConversation(org: string, id: string, offset: number, limit: number): Promise<ConversationHistory> {
+  return api(conversationsPath(org) + '/' + encodeURIComponent(id) + conversationQuery(offset, limit))
+}
+
+export function saveConversationQuestion(org: string, id: string, question: string): Promise<SavedTurn> {
+  return api(conversationsPath(org) + '/' + encodeURIComponent(id) + '/questions', 'POST', { question })
+}
