@@ -95,3 +95,5 @@ details[open] > summary { margin-bottom: 14px; }
   .top nav { order: 3; flex-basis: 100%; }
   summary span { margin-left: 0; display: block; }
 }
+.checkbox { display: flex; align-items: center; gap: 9px; }
+.checkbox input { width: 18px; min-height: 18px; flex: 0 0 18px; }

@@ -1,9 +1,9 @@
 import './style.css'
 import {
   acceptInvitation, api, ApiError, currentProfile, loadProfile, refresh,
-  signIn, signOut, switchOrganization,
+  previewInvitation, rejectInvitation, signIn, signOut, switchOrganization,
 } from './api'
-import type { Invitation, Member, Organization, Page, Profile, Role } from './api'
+import type { Invitation, InvitationPreview, Member, Organization, Page, Profile, Role } from './api'
 
 const root = document.querySelector<HTMLElement>('#app')!
 const pageSize = 20
@@ -11,7 +11,23 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 let renderId = 0
 let busy = false
 let notice = ''
-let invitation: (Invitation & { token: string; organization_id: string }) | undefined
+let invitationLink: { action: 'accept' | 'reject'; org: string; token: string } | undefined
+let invitationPreview: InvitationPreview | undefined
+let invitationStep: 'confirm' | 'password' | 'accepted' | 'rejected' = 'confirm'
+
+function readInvitationLink(): void {
+  invitationLink = undefined
+  invitationPreview = undefined
+  invitationStep = 'confirm'
+  const [path, query] = location.hash.slice(1).split('?')
+  const action = path === 'invitation/accept' ? 'accept' : path === 'invitation/reject' ? 'reject' : null
+  if (!action || !query) return
+  const params = new URLSearchParams(query)
+  const org = params.get('org') ?? ''
+  const token = params.get('token') ?? ''
+  history.replaceState(null, '', '#' + path)
+  if (uuid.test(org) && /^[A-Za-z0-9_-]{64}$/.test(token)) invitationLink = { action, org, token }
+}
 
 function escape(value: string | number): string {
   return String(value).replace(/[&<>"']/g, char => ({
@@ -61,7 +77,7 @@ function frame(title: string, body: string, profile?: Profile): void {
         ${adminOrg && canManage(profile, adminOrg) ? nav('members/' + escape(adminOrg), 'Members') : ''}
         ${profile.is_super_admin ? nav('organizations', 'Organizations') : ''}
       </nav><form data-action="logout" class="logout"><button class="quiet" type="submit">Sign out</button></form>`
-      : `<nav aria-label="Account access">${nav('sign-in', 'Sign in')}${nav('accept-invitation', 'Accept invitation')}</nav>`}
+      : `<nav aria-label="Account access">${nav('sign-in', 'Sign in')}</nav>`}
     </header>
     <main id="main" class="${profile ? 'workspace' : 'access'}" aria-busy="${busy}">
       <section class="${profile ? 'workspace-content' : 'access-card'}">
@@ -91,17 +107,68 @@ function signInPage(): string {
   </form>`
 }
 
-function invitationPage(): string {
-  return `<form data-action="accept" class="form-stack">
-    <label>Organization ID<input name="org" required pattern="[0-9a-fA-F\\-]{36}" spellcheck="false" autocomplete="off"></label>
-    <label>Invitation token<input name="token" type="password" minlength="64" maxlength="64" autocomplete="off" required></label>
-    <label>Full name for a new account<input name="name" autocomplete="name" maxlength="200"></label>
-    <label>Password<input name="password" type="password" maxlength="256" aria-describedby="password-help" required></label>
-    <p class="hint" id="password-help">Use your current password if you already have an account. New accounts require at least 10 characters.</p>
-    <button type="submit">Accept invitation</button>
-  </form>`
+function invitationPage(invite: InvitationPreview, action: 'accept' | 'reject'): string {
+  const organization = escape(invite.organization_name)
+  if (invitationStep === 'password') {
+    return `<p>Finish accepting the invitation to <strong>${organization}</strong>.</p>
+      <form data-action="accept" class="form-stack">
+        ${invite.existing_account ? '' : '<label>Full name<input name="name" autocomplete="name" maxlength="200" required></label>'}
+        <label>${invite.existing_account ? 'Current password' : 'Choose password'}
+          <input name="password" type="password" autocomplete="${invite.existing_account ? 'current-password' : 'new-password'}"
+            minlength="${invite.existing_account ? 1 : 10}" maxlength="256" required></label>
+        ${invite.existing_account ? '<p class="hint">Use your existing EDI account password.</p>' :
+          '<label>Confirm password<input name="confirmation" type="password" autocomplete="new-password" minlength="10" maxlength="256" required></label><p class="hint">Use at least 10 characters.</p>'}
+        <button type="submit">Finish acceptance</button>
+      </form>`
+  }
+  if (action === 'reject') {
+    return `<p>Confirm that you want to decline the invitation from <strong>${organization}</strong>.</p>
+      <form data-action="reject-invitation" class="form-stack">
+        <button type="submit" class="danger">Confirm rejection</button>
+      </form>`
+  }
+  return `<p><strong>${organization}</strong> invited you to join EDI as ${roleName(invite.role).toLowerCase()}.</p>
+    <form data-action="invitation-terms" class="form-stack">
+      <fieldset><legend>Terms of access</legend><p>${escape(invite.terms)}</p>
+        <label class="checkbox"><input type="checkbox" name="terms" required>I agree to the terms of access.</label>
+      </fieldset>
+      <button type="submit">Confirm acceptance</button>
+    </form>`
 }
 
+async function renderInvitation(id: number): Promise<void> {
+  if (invitationStep === 'accepted' || invitationStep === 'rejected') {
+    const accepted = invitationStep === 'accepted'
+    frame(accepted ? 'Invitation accepted' : 'Invitation rejected', accepted
+      ? '<p>Your organization access is ready.</p><a href="#sign-in">Return to EDI</a>'
+      : '<p>The invitation is closed.</p><a href="#sign-in">Return to EDI</a>')
+    return
+  }
+  const link = invitationLink
+  if (!link) {
+    frame('Invitation link required', '<p>Open the Accept or Reject link from your invitation email.</p>')
+    return
+  }
+  const title = link.action === 'reject' ? 'Reject invitation'
+    : invitationStep === 'password' ? 'Set up access' : 'Accept invitation'
+  if (invitationPreview) {
+    frame(title, invitationPage(invitationPreview, link.action))
+    return
+  }
+  frame(title, '<p>Checking your invitation…</p>')
+  try {
+    const preview = await previewInvitation(link.org, link.token)
+    if (id !== renderId) return
+    invitationPreview = preview
+    frame(title, invitationPage(preview, link.action))
+  } catch (error) {
+    if (id !== renderId) return
+    const unavailable = error instanceof ApiError && error.status === 404
+    frame(unavailable ? 'Invitation unavailable' : title,
+      unavailable ? '<a href="#sign-in">Return to EDI</a>' : '<button type="button" data-reload>Try again</button>')
+    showError(error)
+  }
+}
 function accountPage(profile: Profile): string {
   const active = profile.memberships.find(item => item.organization_id === profile.active_organization_id)
   const options = profile.memberships.map(item => `<option value="${escape(item.organization_id)}"
@@ -176,14 +243,7 @@ function membersPage(org: string, name: string, result: Page<Member>, superAdmin
 }
 
 function invitationsPage(org: string, name: string, result: Page<Invitation>): string {
-  const created = invitation?.organization_id === org ? invitation : undefined
   return orgNav(org, name) + `
-    ${created ? `<section class="panel token"><h2>Invitation details</h2>
-      <p>Share the organization ID and token privately with ${escape(created.email)}. The token is displayed only here.</p>
-      <label>Organization ID<input readonly value="${escape(org)}"></label>
-      <label>Invitation token<input readonly value="${escape(created.token)}" autocomplete="off" spellcheck="false"></label>
-      <form data-action="dismiss-token"><button type="submit" class="quiet">Hide token</button></form>
-    </section>` : ''}
     <section class="panel"><h2>Invite a member</h2>
       <form data-action="invite" class="form-grid">
         <label>Email address<input name="email" type="email" required></label>${roleSelect()}
@@ -242,10 +302,12 @@ async function render(): Promise<void> {
     frame('Restoring session', '<p>Connecting to EDI…</p>')
     return
   }
+  if (page === 'invitation' || page === 'accept-invitation') {
+    await renderInvitation(id)
+    return
+  }
   if (!profile) {
-    invitation = undefined
-    if (page === 'accept-invitation') frame('Accept invitation', invitationPage())
-    else frame('Sign in', signInPage())
+    frame('Sign in', signInPage())
     return
   }
   if (page === 'account' || !page || page === 'sign-in' || page === 'accept-invitation') {
@@ -322,24 +384,45 @@ async function submit(form: HTMLFormElement): Promise<void> {
         break
       case 'logout':
         await signOut()
-        invitation = undefined
         notice = 'You signed out.'
         next = 'sign-in'
         break
       case 'switch':
         await switchOrganization(id || field('org'))
-        invitation = undefined
         notice = 'Active organization updated.'
         next = 'account'
         break
+      case 'invitation-terms':
+        if (invitationLink?.action !== 'accept' || !invitationPreview ||
+            invitationStep !== 'confirm' || !data.has('terms')) return
+        invitationStep = 'password'
+        break
       case 'accept': {
-        const target = field('org').trim()
-        if (!uuid.test(target)) throw new Error('Enter the organization ID from your invitation.')
-        await acceptInvitation(target, {
-          token: field('token'), password: field('password'), full_name: field('name').trim() || undefined,
+        const link = invitationLink
+        if (link?.action !== 'accept' || !invitationPreview || invitationStep !== 'password') return
+        if (!invitationPreview.existing_account && field('password') !== field('confirmation')) {
+          throw new Error('The passwords do not match.')
+        }
+        await acceptInvitation(link.org, {
+          token: link.token, password: field('password'), full_name: field('name').trim() || undefined,
+          terms_accepted: true,
         })
-        notice = 'Invitation accepted. Sign in to access your organization.'
-        next = 'sign-in'
+        if (invitationLink === link) {
+          invitationLink = undefined
+          invitationPreview = undefined
+          invitationStep = 'accepted'
+        }
+        break
+      }
+      case 'reject-invitation': {
+        const link = invitationLink
+        if (link?.action !== 'reject' || !invitationPreview) return
+        await rejectInvitation(link.org, link.token)
+        if (invitationLink === link) {
+          invitationLink = undefined
+          invitationPreview = undefined
+          invitationStep = 'rejected'
+        }
         break
       }
       case 'add-member':
@@ -360,17 +443,11 @@ async function submit(form: HTMLFormElement): Promise<void> {
         notice = 'Membership deactivated.'
         break
       case 'invite':
-        invitation = await api<typeof invitation>(invites, 'POST', {
-          email: field('email').trim(), role: field('role'),
-        })
-        notice = 'Invitation created.'
-        break
-      case 'dismiss-token':
-        invitation = undefined
+        await api(invites, 'POST', { email: field('email').trim(), role: field('role') })
+        notice = 'Invitation email sent.'
         break
       case 'revoke':
         await api(invites + '/' + encodeURIComponent(id), 'DELETE')
-        if (invitation?.id === id) invitation = undefined
         notice = 'Invitation revoked.'
         break
       case 'create-org': {
@@ -397,7 +474,7 @@ async function submit(form: HTMLFormElement): Promise<void> {
     busy = false
     if (next) go(next)
     else {
-      if (renderAtStart !== renderId) { invitation = undefined; notice = '' }
+      if (renderAtStart !== renderId) { notice = '' }
       await render()
     }
   } catch (error) {
@@ -426,10 +503,11 @@ root.addEventListener('click', event => {
   if (event.target instanceof HTMLElement && event.target.closest('[data-reload]')) void render()
 })
 window.addEventListener('hashchange', () => {
-  invitation = undefined
+  readInvitationLink()
   void render()
 })
 
+readInvitationLink()
 void (async () => {
   await render()
   let failure: unknown

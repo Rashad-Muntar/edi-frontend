@@ -40,7 +40,7 @@ export interface Invitation {
   id: string
   email: string
   role: Role
-  status: 'pending' | 'accepted' | 'revoked' | 'expired'
+  status: 'pending' | 'accepted' | 'rejected' | 'revoked' | 'expired'
   expires_at: string
 }
 
@@ -146,6 +146,21 @@ export async function switchOrganization(organization_id: string): Promise<void>
 export async function signOut(): Promise<void> {
   await api<void>('/auth/logout', 'POST')
   session = undefined
+}
+
+export interface InvitationPreview {
+  organization_name: string
+  role: Role
+  existing_account: boolean
+  terms: string
+}
+
+export function previewInvitation(org: string, token: string): Promise<InvitationPreview> {
+  return request('/organizations/' + encodeURIComponent(org) + '/users/invitations/preview', 'POST', { token })
+}
+
+export function rejectInvitation(org: string, token: string): Promise<void> {
+  return request('/organizations/' + encodeURIComponent(org) + '/users/invitations/reject', 'POST', { token })
 }
 
 export function acceptInvitation(org: string, body: object): Promise<Member> {

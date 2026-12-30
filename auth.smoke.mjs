@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const frontend = process.env.EDI_SMOKE_URL ?? 'http://127.0.0.1:5173'
+const inbox = process.env.EDI_SMOKE_INBOX_URL ?? 'http://127.0.0.1:8025'
 const admin = process.env.EDI_SMOKE_ADMIN_EMAIL
 const adminPassword = process.env.EDI_SMOKE_ADMIN_PASSWORD
 assert(admin && adminPassword, 'Set credentials for a synthetic platform admin on an isolated backend.')
@@ -70,7 +71,7 @@ try {
 
   const q = JSON.stringify
   const text = (selector, expected) => until(
-    () => evaluate(`document.querySelector(${q(selector)})?.textContent.includes(${q(expected)})`),
+    () => evaluate(`document.querySelector(${q(selector + ":not([hidden])")})?.textContent.includes(${q(expected)})`),
     selector + ' contains ' + expected,
   )
   async function go(path, heading) {
@@ -81,7 +82,7 @@ try {
   async function form(action, values = {}, scope = '') {
     const selector = scope + ' form[data-action="' + action + '"]'
     const target = selector.trim()
-    await until(() => evaluate(`!!document.querySelector(${q(target)})`), 'form ' + action)
+    await until(() => evaluate(`!!document.querySelector(${q(target)})?.querySelector("button:not(:disabled)")`), 'form ' + action)
     await evaluate(`(() => {
       const form = document.querySelector(${q(target)})
       if (form.closest('details')) form.closest('details').open = true
@@ -141,19 +142,69 @@ try {
   await form('deactivate-member', {}, memberRecord)
   await text('#status', 'Membership deactivated')
 
+  async function emailLinks(address) {
+    const message = await until(async () => {
+      const response = await fetch(inbox + '/api/v1/messages')
+      assert.equal(response.status, 200, 'Mailpit inbox is reachable')
+      const { messages } = await response.json()
+      return messages.find(item => item.To.some(recipient => recipient.Address === address))
+    }, 'email for ' + address)
+    const response = await fetch(inbox + '/api/v1/message/' + message.ID)
+    assert.equal(response.status, 200)
+    const { Text, HTML } = await response.json()
+    assert(HTML.includes('Accept invitation') && HTML.includes('Reject invitation'))
+    const open = label => {
+      const target = Text.split(/\r?\n/).find(line => line.startsWith(label + ': '))
+      assert(target, label + ' link is present in the email')
+      const url = new URL(target.slice(label.length + 2))
+      assert.equal(url.origin, new URL(frontend).origin)
+      return url.href
+    }
+    return { accept: open('Accept'), reject: open('Reject') }
+  }
+
   await go('invitations/' + org, 'Invitations')
   await form('invite', { email: 'revoke-' + suffix + '@example.com', role: 'employee' })
-  await text('#status', 'Invitation created')
+  await text('#status', 'Invitation email sent')
   await form('revoke')
   await text('#status', 'Invitation revoked')
+
+  const rejectedEmail = 'reject-' + suffix + '@example.com'
+  await form('invite', { email: rejectedEmail, role: 'employee' })
+  await text('#status', 'Invitation email sent')
+  const rejected = await emailLinks(rejectedEmail)
+  await send('Page.navigate', { url: rejected.reject })
+  await text('h1', 'Reject invitation')
+  await until(() => evaluate('!!document.querySelector("form[data-action=reject-invitation]")'), 'reject confirmation')
+  assert.equal(await evaluate('document.querySelector("input[type=password]") === null'), true)
+  await go('invitations/' + org, 'Invitations')
+  await text('.record', 'pending')
+  await send('Page.navigate', { url: rejected.reject })
+  await form('reject-invitation')
+  await text('h1', 'Invitation rejected')
+  await send('Page.navigate', { url: rejected.accept })
+  await text('h1', 'Invitation unavailable')
+  await go('invitations/' + org, 'Invitations')
+  await text('.record', 'rejected')
+
   await form('invite', { email: invitee, role: 'employee' })
-  await text('#status', 'Invitation created')
-  const token = await evaluate('document.querySelector(".token input[autocomplete=off]").value')
+  await text('#status', 'Invitation email sent')
+  const invited = await emailLinks(invitee)
   await form('logout')
   await text('h1', 'Sign in')
-  await go('accept-invitation', 'Accept invitation')
-  await form('accept', { org, token, password, name: 'Invited Employee' })
-  await text('#status', 'Invitation accepted')
+  await send('Page.navigate', { url: invited.accept })
+  await text('legend', 'Terms of access')
+  assert.equal(await evaluate('document.querySelector("input[type=password]") === null'), true)
+  assert.equal(await evaluate('document.querySelector("form[data-action=invitation-terms]").checkValidity()'), false)
+  assert(!String(await evaluate('location.href')).includes('token='))
+  await evaluate('document.querySelector("input[name=terms]").checked = true')
+  await form('invitation-terms')
+  await text('h1', 'Set up access')
+  await form('accept', { password, confirmation: password + 'x', name: 'Invited Employee' })
+  await text('#error', 'The passwords do not match')
+  await form('accept', { password, confirmation: password, name: 'Invited Employee' })
+  await text('h1', 'Invitation accepted')
+  await go('sign-in', 'Sign in')
   await form('login', { email: invitee, password })
   await text('.details', 'Employee')
   await go('members/' + org, 'Access unavailable')
@@ -163,7 +214,7 @@ try {
   await text('#status', 'Active organization updated')
   await form('logout')
   await text('h1', 'Sign in')
-  console.log('PASS member administration, invitation revocation and acceptance, and employee role restrictions')
+  console.log('PASS member administration, SMTP invitation delivery, revocation, confirmed rejection, and terms-gated acceptance, and employee role restrictions')
 } finally {
   socket?.close()
   if (browser.exitCode === null) {
