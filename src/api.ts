@@ -197,3 +197,17 @@ export function rejectInvitation(org: string, token: string): Promise<void> {
 export function acceptInvitation(org: string, body: object): Promise<Member> {
   return request('/organizations/' + encodeURIComponent(org) + '/users/invitations/accept', 'POST', body)
 }
+
+export type SearchMode = 'keyword' | 'semantic' | 'hybrid'
+
+export interface SearchHit {
+  document_id: string
+  filename: string | null
+  source_position: number
+  page_number: number | null
+  passage: string
+}
+
+export function searchDocuments(org: string, query: string, mode: SearchMode): Promise<{ items: SearchHit[] }> {
+  return api('/organizations/' + encodeURIComponent(org) + '/search', 'POST', { query, mode })
+}

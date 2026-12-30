@@ -1,9 +1,9 @@
 import './style.css'
 import {
   acceptInvitation, api, ApiError, currentProfile, loadProfile, refresh,
-  previewInvitation, rejectInvitation, signIn, signOut, switchOrganization,
+  previewInvitation, rejectInvitation, searchDocuments, signIn, signOut, switchOrganization,
 } from './api'
-import type { Invitation, InvitationPreview, Member, Organization, Page, Profile, Role } from './api'
+import type { Invitation, InvitationPreview, Member, Organization, Page, Profile, Role, SearchHit, SearchMode } from './api'
 
 const root = document.querySelector<HTMLElement>('#app')!
 const pageSize = 20
@@ -84,7 +84,7 @@ function frame(title: string, body: string, profile?: Profile): void {
       ${profile ? `<nav aria-label="Account navigation">
         ${nav('account', 'Account')}
         ${adminOrg && profile.memberships.some(item => item.organization_id === adminOrg)
-          ? nav('documents/' + escape(adminOrg), 'Documents') : ''}
+          ? nav('documents/' + escape(adminOrg), 'Documents') + nav('search/' + escape(adminOrg), 'Search') : ''}
         ${adminOrg && canManage(profile, adminOrg) ? nav('members/' + escape(adminOrg), 'Members') : ''}
         ${profile.is_super_admin ? nav('organizations', 'Organizations') : ''}
       </nav><form data-action="logout" class="logout"><button class="quiet" type="submit">Sign out</button></form>`
@@ -573,8 +573,44 @@ function saveOriginal(file: Blob, filename: string): void {
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
+function searchPage(): string {
+  return `<section class="panel search-panel">
+    <form data-action="search-documents">
+      <fieldset class="search-fields">
+        <legend class="visually-hidden">Search documents</legend>
+        <label>Search query<input name="query" type="search" maxlength="1024" required
+          aria-describedby="search-help" autocomplete="off"></label>
+        <label>Search mode<select name="mode">
+          <option value="hybrid">Hybrid</option>
+          <option value="keyword">Keyword</option>
+          <option value="semantic">Semantic</option>
+        </select></label>
+        <button type="submit">Search</button>
+      </fieldset>
+      <p id="search-help" class="hint">Keyword mode supports exact phrases in quotation marks and the OR operator.</p>
+    </form>
+  </section>
+  <div id="search-results" aria-live="polite" aria-atomic="true"></div>`
+}
+
+function searchResults(org: string, hits: SearchHit[]): string {
+  if (!hits.length) return '<section class="panel"><p>No matching passages found.</p></section>'
+  return `<section class="panel" aria-labelledby="results-title">
+    <h2 id="results-title">${hits.length} ${hits.length === 1 ? 'passage' : 'passages'}</h2>
+    <ol class="search-results">${hits.map(hit => `
+      <li class="search-hit">
+        <h3><a href="#document/${escape(org)}/${escape(hit.document_id)}">${escape(hit.filename ?? 'Source document')}</a></h3>
+        <p class="hint">${hit.page_number == null ? 'Text block ' + hit.source_position : 'Page ' + hit.page_number}</p>
+        <p class="search-passage">${escape(hit.passage)}</p>
+      </li>`).join('')}</ol>
+  </section>`
+}
+
+function isSearchMode(value: string): value is SearchMode {
+  return value === 'keyword' || value === 'semantic' || value === 'hybrid'
+}
 const documentPages: Record<string, string> = {
-  documents: 'Documents', 'document-upload': 'Upload document',
+  documents: 'Documents', 'document-upload': 'Upload document', search: 'Search documents',
   document: 'Document details', 'document-access': 'Document access',
   'document-delete': 'Confirm deletion', processing: 'Processing jobs', 'processing-job': 'Processing job',
 }
@@ -606,11 +642,6 @@ async function render(): Promise<void> {
     return
   }
 
-  const documentPages: Record<string, string> = {
-    documents: 'Documents', 'document-upload': 'Upload document',
-    document: 'Document details', 'document-access': 'Document access',
-    'document-delete': 'Confirm deletion', processing: 'Processing jobs', 'processing-job': 'Processing job',
-  }
   const documentPage = Object.hasOwn(documentPages, page)
   const membership = profile.memberships.find(item => item.organization_id === org)
   const isDocumentAdmin = membership?.role === 'org_admin'
@@ -646,6 +677,8 @@ async function render(): Promise<void> {
         const filter = documentStatus(value) ? value : ''
         const result = await api<Page<DocumentRecord>>(path + query + (filter ? '&status=' + filter : ''))
         content = documentLibrary(org, membership.organization_name, result, filter, isDocumentAdmin)
+      } else if (page === 'search') {
+        content = searchPage()
       } else if (page === 'document-upload') {
         content = documentUpload(org, membership.organization_name)
       } else if (page === 'processing') {
@@ -747,6 +780,30 @@ async function submit(form: HTMLFormElement): Promise<void> {
   let next = ''
   try {
     switch (action) {
+      case 'search-documents': {
+        const query = field('query').trim()
+        const mode = field('mode')
+        const results = root.querySelector('#search-results')
+        const status = root.querySelector('#status')
+        const fields = form.querySelector('fieldset')
+        if (results) results.replaceChildren()
+        if (!query || Array.from(query).length > 1024) {
+          throw new Error('Enter a search query between 1 and 1,024 characters.')
+        }
+        if (!isSearchMode(mode)) throw new Error('Choose a search mode.')
+        if (status) status.textContent = 'Searching…'
+        if (fields) fields.disabled = true
+        try {
+          const response = await searchDocuments(org, query, mode)
+          if (renderAtStart === renderId && renderedHash === location.hash) {
+            if (status) status.textContent = ''
+            if (results) results.innerHTML = searchResults(org, response.items)
+          }
+        } finally {
+          if (fields) fields.disabled = false
+        }
+        return
+      }
       case 'filter-jobs': {
         const status = field('status')
         next = 'processing/' + org + (isJobStatus(status) ? '?status=' + status : '')

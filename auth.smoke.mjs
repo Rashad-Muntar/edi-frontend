@@ -26,8 +26,8 @@ const browser = spawn(chrome, [
 ], { windowsHide: true, stdio: 'ignore' })
 let socket
 
-async function until(check, label) {
-  for (let attempt = 0; attempt < 120; attempt++) {
+async function until(check, label, attempts = 120) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const result = await check()
     if (result) return result
     await delay(100)
@@ -325,10 +325,97 @@ try {
     await text('h1', 'Sign in')
     console.log('PASS confirmed deletion, deleted filter, and unavailable original after deletion')
   }
+  async function searchJourney() {
+    const { acme, beacon } = JSON.parse(await readFile(process.env.EDI_SMOKE_SEARCH_FIXTURES, 'utf8'))
+    const employee = process.env.EDI_SMOKE_DOCUMENT_READER_EMAIL
+    const multi = process.env.EDI_SMOKE_MULTI_ORG_EMAIL
+    assert(employee && multi, 'Set the employee and multi-organization test emails.')
+    const modes = ['keyword', 'semantic', 'hybrid']
+
+    async function search(mode, visible, hidden) {
+      await form('search-documents', { query: 'First digital page', mode })
+      await until(() => evaluate('!!document.querySelector("#search-results section")'), mode + ' search response', 1500)
+      const links = await evaluate('[...document.querySelectorAll("#search-results a")].map(a => a.getAttribute("href"))')
+      if (visible) {
+        assert(links.includes('#document/' + visible.org + '/' + visible.id), mode + ' shows the permitted source')
+        await text('#search-results', visible.filename)
+      }
+      for (const document of hidden) {
+        assert(!links.some(link => link.endsWith('/' + document.id)), mode + ' excludes restricted sources')
+      }
+    }
+
+    async function logout() {
+      await form('logout')
+      await text('h1', 'Sign in')
+    }
+
+    await form('login', { email: employee, password: adminPassword })
+    await text('.details', 'Employee')
+    await go('search/' + acme.org, 'Search documents')
+    for (const mode of modes) await search(mode, acme, [beacon])
+    await text('#search-results', 'Page 1')
+    await form('search-documents', { query: 'a '.repeat(260), mode: 'semantic' })
+    await text('#error', 'exceeds the embedding token limit')
+    assert.equal(await evaluate('document.querySelector("#search-results a")'), null)
+    await form('search-documents', { query: '   ', mode: 'keyword' })
+    await text('#error', 'Enter a search query')
+    assert.equal(await evaluate('document.querySelector("#search-results a")'), null)
+    await logout()
+
+    await form('login', { email: admin, password: adminPassword })
+    await text('.details', 'Organization admin')
+    await go('search/' + acme.org, 'Search documents')
+    for (const mode of modes) await search(mode, undefined, [acme, beacon])
+    await go('document-access/' + acme.org + '/' + acme.id, 'Document access')
+    const grantee = await until(() => evaluate(`[...document.querySelectorAll('select[name=member] option')]
+      .find(option => option.textContent.includes(${q(multi)}))?.value`), 'multi-organization member')
+    await form('grant-document', { member: grantee })
+    await text('#status', 'Read access granted.')
+    await logout()
+
+    await form('login', { email: multi, password: adminPassword })
+    await text('h1', 'Your account')
+    await form('switch', { org: acme.org })
+    await text('#status', 'Active organization updated.')
+    await go('search/' + acme.org, 'Search documents')
+    for (const mode of modes) await search(mode, acme, [beacon])
+
+    const apiBase = process.env.EDI_SMOKE_API_URL ?? frontend + '/api/v1'
+    const adminLogin = await fetch(apiBase + '/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: admin, password: adminPassword }),
+    })
+    assert.equal(adminLogin.status, 200)
+    const credentials = await adminLogin.json()
+    const headers = { Authorization: 'Bearer ' + credentials.access_token }
+    try {
+      const revoked = await fetch(apiBase + '/organizations/' + acme.org + '/documents/' + acme.id +
+        '/permissions/' + grantee, { method: 'DELETE', headers })
+      assert.equal(revoked.status, 204)
+      for (const mode of modes) await search(mode, undefined, [acme, beacon])
+    } finally {
+      assert.equal((await fetch(apiBase + '/auth/logout', { method: 'POST', headers })).status, 204)
+    }
+
+    await go('search/' + beacon.org, 'Switch organization')
+    assert.equal(await evaluate('document.querySelector("[data-action=search-documents]")'), null)
+    await form('switch-document-org')
+    await text('h1', 'Search documents')
+    assert.equal(await evaluate('document.querySelector("#search-results a")'), null)
+    for (const mode of modes) await search(mode, beacon, [acme])
+    await text('#search-results', 'Text block 1')
+    await text('#search-results', '<em>literal text</em>')
+    assert.equal(await evaluate('document.querySelector(".search-passage em")'), null)
+    await logout()
+    console.log('PASS keyword, semantic, and hybrid search respect ownership, explicit grants, same-session revocation, and workspace isolation')
+  }
   await send('Page.enable')
   await send('Page.navigate', { url: frontend })
   await text('h1', 'Sign in')
-  if (process.env.EDI_SMOKE_DOCUMENT_PDF) {
+  if (process.env.EDI_SMOKE_SEARCH_FIXTURES) {
+    await searchJourney()
+  } else if (process.env.EDI_SMOKE_DOCUMENT_PDF) {
     await documentJourney()
   } else {
     await authJourney()

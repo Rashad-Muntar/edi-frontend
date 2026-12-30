@@ -116,3 +116,16 @@ details[open] > summary { margin-bottom: 14px; }
 .danger-link { color: var(--error); }
 
 .workspace-label { color: var(--muted); font-size: .9rem; }
+
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.search-fields { display: grid; grid-template-columns: minmax(220px, 1fr) auto auto; align-items: end; gap: 14px; margin: 0 0 12px; padding: 0; border: 0; }
+.search-panel { margin-bottom: 16px; }
+.search-results { margin: 0; padding-left: 24px; }
+.search-hit { padding: 14px 0; border-top: 1px solid var(--line); }
+.search-hit h3 { margin: 0 0 4px; font-size: 1rem; overflow-wrap: anywhere; }
+.search-hit .hint { margin-bottom: 6px; }
+.search-passage { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 630px) {
+  .search-fields { grid-template-columns: 1fr auto; }
+  .search-fields label:first-of-type { grid-column: 1 / -1; }
+}
