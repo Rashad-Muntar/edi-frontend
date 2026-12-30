@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+
+const frontend = process.env.EDI_SMOKE_URL ?? 'http://127.0.0.1:5173'
+const admin = process.env.EDI_SMOKE_ADMIN_EMAIL
+const adminPassword = process.env.EDI_SMOKE_ADMIN_PASSWORD
+assert(admin && adminPassword, 'Set credentials for a synthetic platform admin on an isolated backend.')
+const chrome = process.env.EDI_SMOKE_CHROME ?? [
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  '/usr/bin/chromium',
+  '/usr/bin/google-chrome',
+].find(existsSync)
+assert(chrome, 'Set EDI_SMOKE_CHROME to a Chromium browser executable.')
+
+const profile = await mkdtemp(join(tmpdir(), 'edi-auth-smoke-'))
+const browser = spawn(chrome, [
+  '--headless', '--disable-gpu', '--no-first-run', '--remote-debugging-port=0',
+  '--user-data-dir=' + profile, 'about:blank',
+], { windowsHide: true, stdio: 'ignore' })
+let socket
+
+async function until(check, label) {
+  for (let attempt = 0; attempt < 120; attempt++) {
+    const result = await check()
+    if (result) return result
+    await delay(100)
+  }
+  throw new Error('Timed out: ' + label)
+}
+
+try {
+  const portFile = await until(() => readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => ''), 'Chromium startup')
+  const [port] = portFile.split('\n')
+  const targets = await (await fetch('http://127.0.0.1:' + port + '/json/list')).json()
+  socket = new WebSocket(targets.find(target => target.type === 'page').webSocketDebuggerUrl)
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true })
+    socket.addEventListener('error', reject, { once: true })
+  })
+  let id = 0
+  const pending = new Map()
+  socket.addEventListener('message', event => {
+    const message = JSON.parse(event.data)
+    if (message.method === 'Page.javascriptDialogOpening') void send('Page.handleJavaScriptDialog', { accept: true })
+    if (message.id) {
+      pending.get(message.id)?.(message)
+      pending.delete(message.id)
+    }
+  })
+
+  function send(method, params = {}) {
+    const requestId = ++id
+    return new Promise((resolve, reject) => {
+      pending.set(requestId, message => message.error ? reject(new Error(message.error.message)) : resolve(message.result))
+      socket.send(JSON.stringify({ id: requestId, method, params }))
+    })
+  }
+
+  async function evaluate(expression) {
+    const result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text)
+    return result.result.value
+  }
+
+  const q = JSON.stringify
+  const text = (selector, expected) => until(
+    () => evaluate(`document.querySelector(${q(selector)})?.textContent.includes(${q(expected)})`),
+    selector + ' contains ' + expected,
+  )
+  async function go(path, heading) {
+    await evaluate('location.hash = ' + q(path))
+    await text('h1', heading)
+  }
+
+  async function form(action, values = {}, scope = '') {
+    const selector = scope + ' form[data-action="' + action + '"]'
+    const target = selector.trim()
+    await until(() => evaluate(`!!document.querySelector(${q(target)})`), 'form ' + action)
+    await evaluate(`(() => {
+      const form = document.querySelector(${q(target)})
+      if (form.closest('details')) form.closest('details').open = true
+      for (const [field, value] of Object.entries(${q(values)})) form.elements.namedItem(field).value = value
+      if (!form.checkValidity()) throw new Error('Invalid form: ' + [...form.elements].filter(element => element.validity && !element.validity.valid).map(element => element.name).join(', '))
+      form.requestSubmit()
+    })()`)
+  }
+
+  await send('Page.enable')
+  await send('Page.navigate', { url: frontend })
+  await text('h1', 'Sign in')
+  await form('login', { email: admin, password: 'incorrect-password' })
+  await text('#error', 'Invalid email or password')
+  await form('login', { email: admin, password: adminPassword })
+  await text('h1', 'Your account')
+  assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0)
+  const cookie = (await send('Network.getCookies', { urls: [frontend + '/api/v1/auth/refresh'] })).cookies.find(item => item.name === 'edi_refresh_token')
+  assert(cookie?.httpOnly, 'refresh cookie is HttpOnly')
+  await send('Page.reload')
+  await text('h1', 'Your account')
+  const rotated = (await send('Network.getCookies', { urls: [frontend + '/api/v1/auth/refresh'] })).cookies.find(item => item.name === 'edi_refresh_token')
+  assert(rotated && rotated.value !== cookie.value, 'reload rotates the refresh cookie')
+  console.log('PASS invalid login, valid login, HttpOnly cookie, and session restoration')
+
+  const suffix = Date.now().toString(36)
+  const name = 'Smoke organization ' + suffix
+  const password = 'LocalSmokePassword123!'
+  const orgAdmin = 'org-' + suffix + '@example.com'
+  const employee = 'employee-' + suffix + '@example.com'
+  const invitee = 'invite-' + suffix + '@example.com'
+
+  await go('organizations', 'Organizations')
+  await form('create-org', { name, slug: 'smoke-' + suffix, adminEmail: orgAdmin, adminName: 'Org Test Admin', adminPassword: password })
+  await text('#status', 'Organization created')
+  const org = await evaluate(`[...document.querySelectorAll('details.record')].find(item => item.textContent.includes(${q(name)})).querySelector('form').dataset.id`)
+  const orgRecord = 'details.record:has(form[data-id="' + org + '"])'
+  await form('update-org', { name: name + ' updated' }, orgRecord)
+  await text('#status', 'Organization updated')
+  await form('switch', {}, orgRecord)
+  await text('#status', 'Active organization updated')
+  await text('.details', org)
+  await form('logout')
+  await text('h1', 'Sign in')
+  assert(!(await send('Network.getCookies', { urls: [frontend + '/api/v1/auth/refresh'] })).cookies.some(item => item.name === 'edi_refresh_token'))
+  console.log('PASS platform organization creation, update, context switch, and logout')
+
+  await form('login', { email: orgAdmin, password })
+  await text('.details', 'Organization admin')
+  await go('members/' + org, 'Members')
+  await form('add-member', { email: employee, name: 'Test Employee', role: 'employee', password })
+  await text('#status', 'Member added')
+  const member = await evaluate(`[...document.querySelectorAll('details.record')].find(item => item.textContent.includes(${q(employee)})).querySelector('form').dataset.id`)
+  const memberRecord = 'details.record:has(form[data-id="' + member + '"])'
+  await form('update-member', { name: 'Updated Employee' }, memberRecord)
+  await text('#status', 'Member updated')
+  await form('deactivate-member', {}, memberRecord)
+  await text('#status', 'Membership deactivated')
+
+  await go('invitations/' + org, 'Invitations')
+  await form('invite', { email: 'revoke-' + suffix + '@example.com', role: 'employee' })
+  await text('#status', 'Invitation created')
+  await form('revoke')
+  await text('#status', 'Invitation revoked')
+  await form('invite', { email: invitee, role: 'employee' })
+  await text('#status', 'Invitation created')
+  const token = await evaluate('document.querySelector(".token input[autocomplete=off]").value')
+  await form('logout')
+  await text('h1', 'Sign in')
+  await go('accept-invitation', 'Accept invitation')
+  await form('accept', { org, token, password, name: 'Invited Employee' })
+  await text('#status', 'Invitation accepted')
+  await form('login', { email: invitee, password })
+  await text('.details', 'Employee')
+  await go('members/' + org, 'Access unavailable')
+  await go('organizations', 'Access unavailable')
+  await go('account', 'Your account')
+  await form('switch', { org })
+  await text('#status', 'Active organization updated')
+  await form('logout')
+  await text('h1', 'Sign in')
+  console.log('PASS member administration, invitation revocation and acceptance, and employee role restrictions')
+} finally {
+  socket?.close()
+  if (browser.exitCode === null) {
+    const exited = new Promise(resolve => browser.once('exit', resolve))
+    browser.kill()
+    await Promise.race([exited, delay(2500)])
+  }
+  await rm(profile, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 }).catch(() => {})
+}

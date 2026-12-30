@@ -1,0 +1,153 @@
+export type Role = 'employee' | 'org_admin'
+
+export interface Membership {
+  organization_id: string
+  organization_name: string
+  role: Role
+}
+
+export interface Profile {
+  full_name: string
+  email: string
+  is_super_admin: boolean
+  active_organization_id: string | null
+  active_organization_role: Role | null
+  memberships: Membership[]
+}
+
+interface Session {
+  access_token: string
+  user: Profile
+}
+
+export interface Organization {
+  id: string
+  name: string
+  slug: string
+  is_active: boolean
+}
+
+export interface Member {
+  user_id: string
+  full_name: string
+  email: string
+  role: Role
+  membership_active: boolean
+  user_active: boolean
+}
+
+export interface Invitation {
+  id: string
+  email: string
+  role: Role
+  status: 'pending' | 'accepted' | 'revoked' | 'expired'
+  expires_at: string
+}
+
+export interface Page<T> {
+  items: T[]
+  total: number
+  offset: number
+  limit: number
+}
+
+interface ErrorBody {
+  error?: { code?: string; message?: string; correlation_id?: string }
+}
+
+export class ApiError extends Error {
+  readonly status: number
+  readonly code?: string
+  readonly correlationId?: string
+
+  constructor(status: number, body: ErrorBody) {
+    super(body.error?.message || 'The request could not be completed.')
+    this.status = status
+    this.code = body.error?.code
+    this.correlationId = body.error?.correlation_id
+  }
+}
+
+const base = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, '')
+let session: Session | undefined
+let refreshInProgress: Promise<Profile> | undefined
+
+async function request<T>(path: string, method: string, body?: object, token?: string): Promise<T> {
+  const headers = new Headers({ Accept: 'application/json' })
+  if (token) headers.set('Authorization', 'Bearer ' + token)
+  if (body) headers.set('Content-Type', 'application/json')
+
+  let response: Response
+  try {
+    response = await fetch(base + path, {
+      method, headers, credentials: 'include', cache: 'no-store',
+      body: body ? JSON.stringify(body) : undefined,
+    })
+  } catch {
+    throw new Error('The EDI API is unreachable. Check the connection and try again.')
+  }
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({})) as ErrorBody
+    throw new ApiError(response.status, error)
+  }
+  if (response.status === 204) return undefined as T
+  return await response.json() as T
+}
+
+function acceptSession(value: Session): Profile {
+  session = value
+  return value.user
+}
+
+export function currentProfile(): Profile | undefined {
+  return session?.user
+}
+
+export function refresh(): Promise<Profile> {
+  if (!refreshInProgress) {
+    refreshInProgress = request<Session>('/auth/refresh', 'POST')
+      .then(acceptSession)
+      .catch((error: unknown) => {
+        if (error instanceof ApiError && error.status === 401) session = undefined
+        throw error
+      })
+      .finally(() => { refreshInProgress = undefined })
+  }
+  return refreshInProgress
+}
+
+export async function api<T>(path: string, method = 'GET', body?: object): Promise<T> {
+  if (!session) throw new ApiError(401, { error: { message: 'Your session has ended. Sign in again.' } })
+  const token = session.access_token
+  try {
+    return await request<T>(path, method, body, token)
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 401) throw error
+    if (session?.access_token === token) await refresh()
+    if (!session) throw error
+    return await request<T>(path, method, body, session.access_token)
+  }
+}
+
+export async function signIn(email: string, password: string): Promise<Profile> {
+  return acceptSession(await request<Session>('/auth/login', 'POST', { email, password }))
+}
+
+export async function loadProfile(): Promise<Profile> {
+  const user = await api<Profile>('/auth/me')
+  if (session) session.user = user
+  return user
+}
+
+export async function switchOrganization(organization_id: string): Promise<void> {
+  acceptSession(await api<Session>('/auth/switch-organization', 'POST', { organization_id }))
+}
+
+export async function signOut(): Promise<void> {
+  await api<void>('/auth/logout', 'POST')
+  session = undefined
+}
+
+export function acceptInvitation(org: string, body: object): Promise<Member> {
+  return request('/organizations/' + encodeURIComponent(org) + '/users/invitations/accept', 'POST', body)
+}
