@@ -71,6 +71,7 @@ export class ApiError extends Error {
 
 const base = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, '')
 let session: Session | undefined
+let sessionContext = 0
 let refreshInProgress: Promise<Profile> | undefined
 
 async function request<T>(
@@ -97,7 +98,13 @@ async function request<T>(
   return (format === 'blob' ? await response.blob() : await response.json()) as T
 }
 
+function assertSessionContext(context: number): void {
+  if (context !== sessionContext) throw new DOMException('Organization context changed.', 'AbortError')
+}
+
 function acceptSession(value: Session): Profile {
+  if (session?.user.id !== value.user.id ||
+      session?.user.active_organization_id !== value.user.active_organization_id) sessionContext++
   session = value
   return value.user
 }
@@ -108,10 +115,17 @@ export function currentProfile(): Profile | undefined {
 
 export function refresh(): Promise<Profile> {
   if (!refreshInProgress) {
+    const context = sessionContext
     refreshInProgress = request<Session>('/auth/refresh', 'POST')
-      .then(acceptSession)
+      .then(value => {
+        assertSessionContext(context)
+        return acceptSession(value)
+      })
       .catch((error: unknown) => {
-        if (error instanceof ApiError && error.status === 401) session = undefined
+        if (context === sessionContext && error instanceof ApiError && error.status === 401) {
+          session = undefined
+          sessionContext++
+        }
         throw error
       })
       .finally(() => { refreshInProgress = undefined })
@@ -123,15 +137,21 @@ export async function api<T>(
   path: string, method = 'GET', body?: object, format: 'json' | 'blob' = 'json',
 ): Promise<T> {
   if (!session) throw new ApiError(401, { error: { message: 'Your session has ended. Sign in again.' } })
+  const context = sessionContext
   const token = session.access_token
+  let result: T
   try {
-    return await request<T>(path, method, body, token, format)
+    result = await request<T>(path, method, body, token, format)
   } catch (error) {
+    assertSessionContext(context)
     if (!(error instanceof ApiError) || error.status !== 401) throw error
     if (session?.access_token === token) await refresh()
+    assertSessionContext(context)
     if (!session) throw error
-    return await request<T>(path, method, body, session.access_token, format)
+    result = await request<T>(path, method, body, session.access_token, format)
   }
+  assertSessionContext(context)
+  return result
 }
 
 export async function signIn(email: string, password: string): Promise<Profile> {
@@ -140,17 +160,23 @@ export async function signIn(email: string, password: string): Promise<Profile> 
 
 export async function loadProfile(): Promise<Profile> {
   const user = await api<Profile>('/auth/me')
-  if (session) session.user = user
+  if (session) acceptSession({ ...session, user })
   return user
 }
 
 export async function switchOrganization(organization_id: string): Promise<void> {
+  await refreshInProgress
+  // Discard reads and retries started in the previous workspace.
+  sessionContext++
   acceptSession(await api<Session>('/auth/switch-organization', 'POST', { organization_id }))
 }
 
 export async function signOut(): Promise<void> {
+  await refreshInProgress
+  sessionContext++
   await api<void>('/auth/logout', 'POST')
   session = undefined
+  sessionContext++
 }
 
 export interface InvitationPreview {

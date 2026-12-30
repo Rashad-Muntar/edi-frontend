@@ -114,3 +114,5 @@ details[open] > summary { margin-bottom: 14px; }
 .document-empty { margin-top: 18px; }
 
 .danger-link { color: var(--error); }
+
+.workspace-label { color: var(--muted); font-size: .9rem; }

@@ -181,8 +181,8 @@ try {
     await form('login', { email: proofEmail, password: proofPassword })
     await text('.details', 'Employee')
     await go(processing, 'Access unavailable')
-    await go(pdfDetail, 'Document details')
-    await text('#error', 'not found')
+    await go(pdfDetail, 'Access unavailable')
+    await text('main', 'unavailable in the selected organization')
     await form('logout')
     await text('h1', 'Sign in')
 
@@ -217,14 +217,93 @@ try {
     await form('login', { email: proofEmail, password: proofPassword })
     await text('.details', 'Employee')
     await go(processing, 'Access unavailable')
-    await go(pdfDetail, 'Document details')
-    await text('#error', 'not found')
+    await go(pdfDetail, 'Access unavailable')
+    await text('main', 'unavailable in the selected organization')
     await form('logout')
     await text('h1', 'Sign in')
     console.log('PASS private originals, administrator grant and revoke, and reader permission enforcement')
 
     await form('login', { email: admin, password: adminPassword })
     await text('.details', 'Organization admin')
+    const multiEmail = process.env.EDI_SMOKE_MULTI_ORG_EMAIL
+    const platformEmail = process.env.EDI_SMOKE_PLATFORM_EMAIL
+    if (multiEmail && platformEmail) {
+      await go(access, 'Document access')
+      const multiMember = await until(() => evaluate(`[...document.querySelectorAll('select[name=member] option')]
+        .find(option => option.textContent.includes(${q(multiEmail)}))?.value`), 'multi-organization member')
+      await form('grant-document', { member: multiMember })
+      await text('#status', 'Read access granted.')
+      await form('logout')
+      await text('h1', 'Sign in')
+
+      await form('login', { email: multiEmail, password: adminPassword })
+      await text('h1', 'Your account')
+      const beacon = await evaluate(`[...document.querySelectorAll('select[name=org] option')]
+        .find(option => option.value !== ${q(org)})?.value`)
+      assert(beacon, 'multi-organization test account has a second membership')
+      await form('switch', { org })
+      await text('#status', 'Active organization updated.')
+      await text('.details', 'Employee')
+      await go(pdfDetail, 'Document details')
+      await text('h2', basename(pdf))
+
+      await send('Network.enable')
+      const requests = []
+      const observe = event => {
+        const message = JSON.parse(event.data)
+        if (message.method === 'Network.requestWillBeSent') requests.push(message.params.request.url)
+      }
+      socket.addEventListener('message', observe)
+      await go('documents/' + beacon, 'Switch organization')
+      assert(!String(await evaluate('document.body.innerText')).includes(basename(pdf)))
+      assert(!requests.some(url => new URL(url).pathname.endsWith('/organizations/' + beacon + '/documents')))
+      await form('switch-document-org')
+      socket.removeEventListener('message', observe)
+      await text('h1', 'Documents')
+      assert(!String(await evaluate('document.body.innerText')).includes(basename(pdf)))
+      const forged = 'document/' + beacon + '/' + pdfId
+      await go(forged, 'Access unavailable')
+      await text('main', 'unavailable in the selected organization')
+      await go(access, 'Access unavailable')
+      await text('main', 'unavailable for your account')
+
+      await go(pdfDetail, 'Switch organization')
+      await form('switch-document-org')
+      await text('h2', basename(pdf))
+      await text('.workspace-label', 'Acme')
+
+      const apiBase = process.env.EDI_SMOKE_API_URL ?? frontend + '/api/v1'
+      const adminLogin = await fetch(apiBase + '/auth/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: admin, password: adminPassword }),
+      })
+      assert.equal(adminLogin.status, 200)
+      const credentials = await adminLogin.json()
+      const headers = { Authorization: 'Bearer ' + credentials.access_token }
+      try {
+        const revoked = await fetch(apiBase + '/organizations/' + org + '/documents/' + pdfId +
+          '/permissions/' + multiMember, { method: 'DELETE', headers })
+        assert.equal(revoked.status, 204)
+        await evaluate('document.querySelector("[data-reload]").click()')
+        await text('h1', 'Access unavailable')
+        assert.equal(await evaluate('document.querySelector("[data-action=download-document]")'), null)
+      } finally {
+        const loggedOut = await fetch(apiBase + '/auth/logout', { method: 'POST', headers })
+        assert.equal(loggedOut.status, 204)
+      }
+      await form('logout')
+      await text('h1', 'Sign in')
+
+      await form('login', { email: platformEmail, password: adminPassword })
+      await text('.details', 'Platform super admin')
+      await go(pdfDetail, 'Access unavailable')
+      await text('main', 'unavailable for your account')
+      await form('logout')
+      await text('h1', 'Sign in')
+      await form('login', { email: admin, password: adminPassword })
+      await text('.details', 'Organization admin')
+      console.log('PASS explicit workspace switch, cross-tenant document ID rejection, per-tenant roles, revocation in an open session, and platform admin boundary')
+    }
     for (const [index, destination] of destinations.entries()) {
       await go(destination, 'Document details')
       await text('h2', basename(index === 0 ? pdf : docx))

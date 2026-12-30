@@ -10,6 +10,8 @@ const pageSize = 20
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 let renderId = 0
 let busy = false
+let switchingOrganization = false
+let renderedHash = ''
 let statusTimer: number | undefined
 let notice = ''
 let invitationLink: { action: 'accept' | 'reject'; org: string; token: string } | undefined
@@ -70,8 +72,10 @@ function nav(path: string, label: string): string {
 }
 
 function frame(title: string, body: string, profile?: Profile): void {
+  renderedHash = location.hash
   document.title = title + ' | EDI'
   const adminOrg = profile?.active_organization_id
+  const workspace = profile?.memberships.find(item => item.organization_id === adminOrg)
   root.innerHTML = `
     <header class="top">
       <a class="brand" href="#${profile ? 'account' : 'sign-in'}" aria-label="EDI home">
@@ -88,6 +92,7 @@ function frame(title: string, body: string, profile?: Profile): void {
     </header>
     <main id="main" class="${profile ? 'workspace' : 'access'}" aria-busy="${busy}">
       <section class="${profile ? 'workspace-content' : 'access-card'}">
+        ${workspace ? `<p class="workspace-label">Organization: <strong>${escape(workspace.organization_name)}</strong></p>` : ''}
         <h1 tabindex="-1">${escape(title)}</h1>
         <p id="status" class="status" role="status">${escape(notice)}</p>
         <p id="error" class="error" role="alert" hidden></p>
@@ -521,6 +526,7 @@ function documentAccess(
   return `<p><a href="#document/${escape(org)}/${id}">Back to document</a></p>
     <p>${escape(document.original_filename ?? 'Document')}</p>
     <section class="panel"><h2>Grant read access</h2>
+      <p>Grants let active members in this organization find the document and download its original.</p>
       ${candidates.length ? `<form data-action="grant-document" class="inline-form">
         <label>Organization member<select name="member" required>
           <option value="">Select a member</option>
@@ -532,12 +538,18 @@ function documentAccess(
       </nav>` : ''}
     </section>
     <section class="panel"><h2>Current read grants</h2>
-      <p>The uploader has access through document ownership.</p>
-      ${grants.user_ids.map(userId => `<article class="record">
-        <strong>${escape(names.get(userId)?.email ?? userId)}</strong>
-        <form data-action="revoke-document" data-id="${escape(userId)}">
-          <button type="submit" class="danger">Revoke access</button>
-        </form></article>`).join('') || '<p>No explicit read grants.</p>'}
+      <p>The uploader has access through document ownership. An inactive member cannot use a grant.</p>
+      ${grants.user_ids.map(userId => {
+        const member = names.get(userId)
+        const label = member ? member.full_name + ' · ' + member.email : 'Member ID ' + userId
+        return `<article class="record">
+          <div><strong>${escape(label)}</strong>
+            ${member && (!member.membership_active || !member.user_active) ? '<p class="hint">Inactive membership or account</p>' : ''}
+          </div>
+          <form data-action="revoke-document" data-id="${escape(userId)}" data-member="${escape(label)}">
+            <button type="submit" class="danger">Revoke access</button>
+          </form></article>`
+      }).join('') || '<p>No explicit read grants.</p>'}
       ${paginate(path + '?members=' + members.offset, { ...grants, items: grants.user_ids })}
     </section>`
 }
@@ -561,6 +573,11 @@ function saveOriginal(file: Blob, filename: string): void {
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
+const documentPages: Record<string, string> = {
+  documents: 'Documents', 'document-upload': 'Upload document',
+  document: 'Document details', 'document-access': 'Document access',
+  'document-delete': 'Confirm deletion', processing: 'Processing jobs', 'processing-job': 'Processing job',
+}
 let restoring = true
 
 async function render(): Promise<void> {
@@ -570,6 +587,10 @@ async function render(): Promise<void> {
   const profile = currentProfile()
   if (restoring) {
     frame('Restoring session', '<p>Connecting to EDI…</p>')
+    return
+  }
+  if (switchingOrganization) {
+    frame('Switching organization', '<p>Opening the selected organization…</p>')
     return
   }
   if (page === 'invitation' || page === 'accept-invitation') {
@@ -602,6 +623,14 @@ async function render(): Promise<void> {
   const validOrgRoute = (page === 'members' || page === 'invitations') && uuid.test(org) && canManage(profile, org)
   if (!(page === 'organizations' ? profile.is_super_admin : validDocumentRoute || validOrgRoute)) {
     frame('Access unavailable', '<p>This page is unavailable for your account.</p><a href="#account">Return to account</a>', profile)
+    return
+  }
+  if (validDocumentRoute && membership && org !== profile.active_organization_id) {
+    frame('Switch organization', `<p>Open this page in <strong>${escape(membership.organization_name)}</strong>
+      as ${escape(roleName(membership.role).toLowerCase())}.</p>
+      <form data-action="switch-document-org" class="inline-form">
+        <button type="submit">Switch and continue</button><a href="#account">Cancel</a>
+      </form>`, profile)
     return
   }
   const pendingNotice = notice
@@ -675,13 +704,22 @@ async function render(): Promise<void> {
       go('sign-in')
       return
     }
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      void render()
+      return
+    }
+    if (documentPage && error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+      frame('Access unavailable', `<p>This document page is unavailable in the selected organization.</p>
+        <a href="#documents/${escape(org)}">Back to documents</a>`, currentProfile())
+      return
+    }
     frame(title, '<button type="button" data-reload>Try again</button>', currentProfile())
     showError(error)
   }
 }
 
 async function submit(form: HTMLFormElement): Promise<void> {
-  if (busy || restoring) return
+  if (busy || restoring || renderedHash !== location.hash) return
   const action = form.dataset.action
   const id = form.dataset.id ?? ''
   const { org, documentId } = route()
@@ -697,7 +735,7 @@ async function submit(form: HTMLFormElement): Promise<void> {
     'deactivate-member': 'Deactivate this membership and revoke its active sessions?',
     revoke: 'Revoke this invitation?',
     'reprocess-job': 'Reprocess this document? Its current search index will be cleared while the job runs.',
-    'revoke-document': 'Revoke this member’s access to the original file?',
+    'revoke-document': 'Revoke document access for ' + (form.dataset.member ?? 'this member') + '?',
   }
   const confirmation = destructive[action ?? ''] ??
     (action === 'update-org' && field('active') === 'false' ? 'Save this organization as inactive and revoke organization sessions?' :
@@ -770,10 +808,27 @@ async function submit(form: HTMLFormElement): Promise<void> {
         next = 'sign-in'
         break
       case 'switch':
-        await switchOrganization(id || field('org'))
+      case 'switch-document-org': {
+        const from = location.hash
+        const target = action === 'switch-document-org' ? org : id || field('org')
+        const reloadPage = action === 'switch-document-org' ? from.slice(1) : 'account'
+        switchingOrganization = true
+        window.clearTimeout(statusTimer)
+        frame('Switching organization', '<p>Opening the selected organization…</p>')
+        try {
+          await switchOrganization(target)
+        } catch (error) {
+          switchingOrganization = false
+          await render()
+          showError(error)
+          return
+        } finally {
+          switchingOrganization = false
+        }
         notice = 'Active organization updated.'
-        next = 'account'
+        next = location.hash === from ? reloadPage : 'account'
         break
+      }
       case 'invitation-terms':
         if (invitationLink?.action !== 'accept' || !invitationPreview ||
             invitationStep !== 'confirm' || !data.has('terms')) return
@@ -861,7 +916,9 @@ async function submit(form: HTMLFormElement): Promise<void> {
     }
   } catch (error) {
     if (renderAtStart === renderId) {
-      if (error instanceof ApiError && error.status === 401 && !currentProfile() &&
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        await render()
+      } else if (error instanceof ApiError && error.status === 401 && !currentProfile() &&
           action !== 'login' && action !== 'accept') {
         notice = 'Your session has ended. Sign in again.'
         go('sign-in')
@@ -893,6 +950,14 @@ root.addEventListener('submit', event => {
 root.addEventListener('click', event => {
   if (event.target instanceof HTMLElement && event.target.closest('[data-reload]')) void render()
 })
+function recheckDocumentPage(): void {
+  if (!busy && !document.hidden && currentProfile() && Object.hasOwn(documentPages, route().page)) {
+    void render()
+  }
+}
+
+document.addEventListener('visibilitychange', recheckDocumentPage)
+window.addEventListener('pageshow', event => { if (event.persisted) recheckDocumentPage() })
 window.addEventListener('hashchange', () => {
   readInvitationLink()
   void render()
