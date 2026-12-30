@@ -410,10 +410,101 @@ try {
     await logout()
     console.log('PASS keyword, semantic, and hybrid search respect ownership, explicit grants, same-session revocation, and workspace isolation')
   }
+  async function questionJourney() {
+    const fixtures = JSON.parse(await readFile(process.env.EDI_SMOKE_ANSWER_FIXTURES, 'utf8'))
+    const { acme, beacon } = fixtures
+    const employee = process.env.EDI_SMOKE_DOCUMENT_READER_EMAIL
+    const multi = process.env.EDI_SMOKE_MULTI_ORG_EMAIL
+    assert(employee && multi, 'Set the employee and multi-organization test emails.')
+    const question = 'What is the roof damage deductible?'
+
+    async function ask(expected, source) {
+      await form('ask-document-question', { question })
+      const outcome = await until(() => evaluate(`(() => {
+        const heading = document.querySelector('#answer-title')?.textContent
+        const error = document.querySelector('#error')
+        return heading || (error && !error.hidden ? error.textContent : '')
+      })()`), 'question outcome', 1800)
+      assert.equal(outcome, expected ? 'Answer' : 'Insufficient evidence')
+      if (!expected) {
+        await text('#question-result', 'enough accessible document evidence')
+        assert.equal(await evaluate('document.querySelector("#question-result a")'), null)
+        assert.equal(await evaluate('document.querySelector(".answer-text")'), null)
+        return
+      }
+      await text('.answer-text', expected)
+      await text('.answer-source blockquote', expected)
+      const links = await evaluate('[...document.querySelectorAll(".answer-source a")].map(link => link.getAttribute("href"))')
+      assert.deepEqual(links, ['#document/' + source.org + '/' + source.id])
+      await text('.answer-source a', source.filename)
+    }
+
+    async function logout() {
+      await form('logout')
+      await text('h1', 'Sign in')
+    }
+
+    await form('login', { email: employee, password: adminPassword })
+    await text('.details', 'Employee')
+    await go('questions/' + acme.org, 'Ask a question')
+    await ask()
+    await logout()
+
+    await form('login', { email: admin, password: adminPassword })
+    await text('.details', 'Organization admin')
+    await go('questions/' + acme.org, 'Ask a question')
+    await ask('$750', acme)
+    await text('.answer-source', 'Page 1')
+    await evaluate('document.querySelector(".answer-source a").click()')
+    await text('h2', acme.filename)
+    await go('document-access/' + acme.org + '/' + acme.id, 'Document access')
+    const recipient = await until(() => evaluate(`[...document.querySelectorAll('select[name=member] option')]
+      .find(option => option.textContent.includes(${q(employee)}))?.value`), 'employee grant recipient')
+    await form('grant-document', { member: recipient })
+    await text('#status', 'Read access granted.')
+    await logout()
+
+    await form('login', { email: employee, password: adminPassword })
+    await text('.details', 'Employee')
+    await go('questions/' + acme.org, 'Ask a question')
+    await ask('$750', acme)
+    const base = process.env.EDI_SMOKE_API_URL ?? frontend + '/api/v1'
+    const adminLogin = await fetch(base + '/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: admin, password: adminPassword }),
+    })
+    assert.equal(adminLogin.status, 200)
+    const { access_token } = await adminLogin.json()
+    const headers = { Authorization: 'Bearer ' + access_token }
+    try {
+      const grant = base + '/organizations/' + acme.org + '/documents/' + acme.id + '/permissions/' + recipient
+      assert.equal((await fetch(grant, { method: 'DELETE', headers })).status, 204)
+      await ask()
+    } finally {
+      assert.equal((await fetch(base + '/auth/logout', { method: 'POST', headers })).status, 204)
+    }
+    await logout()
+
+    await form('login', { email: multi, password: adminPassword })
+    await text('h1', 'Your account')
+    await form('switch', { org: acme.org })
+    await text('#status', 'Active organization updated.')
+    await go('questions/' + acme.org, 'Ask a question')
+    await ask()
+    await go('questions/' + beacon.org, 'Switch organization')
+    await form('switch-document-org')
+    await text('h1', 'Ask a question')
+    await ask('$999', beacon)
+    await text('.answer-source', 'Text block 1')
+    await logout()
+    console.log('PASS real question answers, PDF and DOCX citations, grant and revoke, abstention, and tenant switching')
+  }
   await send('Page.enable')
   await send('Page.navigate', { url: frontend })
   await text('h1', 'Sign in')
-  if (process.env.EDI_SMOKE_SEARCH_FIXTURES) {
+  if (process.env.EDI_SMOKE_ANSWER_FIXTURES) {
+    await questionJourney()
+  } else if (process.env.EDI_SMOKE_SEARCH_FIXTURES) {
     await searchJourney()
   } else if (process.env.EDI_SMOKE_DOCUMENT_PDF) {
     await documentJourney()

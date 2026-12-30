@@ -1,9 +1,9 @@
 import './style.css'
 import {
-  acceptInvitation, api, ApiError, currentProfile, loadProfile, refresh,
+  acceptInvitation, api, ApiError, askDocumentQuestion, currentProfile, loadProfile, refresh,
   previewInvitation, rejectInvitation, searchDocuments, signIn, signOut, switchOrganization,
 } from './api'
-import type { Invitation, InvitationPreview, Member, Organization, Page, Profile, Role, SearchHit, SearchMode } from './api'
+import type { Invitation, InvitationPreview, Member, Organization, Page, Profile, QuestionAnswer, Role, SearchHit, SearchMode } from './api'
 
 const root = document.querySelector<HTMLElement>('#app')!
 const pageSize = 20
@@ -84,7 +84,8 @@ function frame(title: string, body: string, profile?: Profile): void {
       ${profile ? `<nav aria-label="Account navigation">
         ${nav('account', 'Account')}
         ${adminOrg && profile.memberships.some(item => item.organization_id === adminOrg)
-          ? nav('documents/' + escape(adminOrg), 'Documents') + nav('search/' + escape(adminOrg), 'Search') : ''}
+          ? nav('documents/' + escape(adminOrg), 'Documents')
+            + nav('search/' + escape(adminOrg), 'Search') + nav('questions/' + escape(adminOrg), 'Ask a question') : ''}
         ${adminOrg && canManage(profile, adminOrg) ? nav('members/' + escape(adminOrg), 'Members') : ''}
         ${profile.is_super_admin ? nav('organizations', 'Organizations') : ''}
       </nav><form data-action="logout" class="logout"><button class="quiet" type="submit">Sign out</button></form>`
@@ -609,8 +610,43 @@ function searchResults(org: string, hits: SearchHit[]): string {
 function isSearchMode(value: string): value is SearchMode {
   return value === 'keyword' || value === 'semantic' || value === 'hybrid'
 }
+function questionPage(): string {
+  return `<section class="panel question-panel">
+    <form data-action="ask-document-question">
+      <fieldset class="question-fields">
+        <legend class="visually-hidden">Ask about documents</legend>
+        <label>Question<textarea name="question" maxlength="512" rows="3" required
+          aria-describedby="question-help"></textarea></label>
+        <p id="question-help" class="hint">Ask about documents you can access in this organization.</p>
+        <button type="submit">Ask question</button>
+      </fieldset>
+    </form>
+  </section>
+  <div id="question-result" aria-live="polite"></div>`
+}
+
+function questionResult(org: string, response: QuestionAnswer): string {
+  if (response.status === 'insufficient_evidence') {
+    return `<section class="panel" aria-labelledby="answer-title">
+      <h2 id="answer-title">Insufficient evidence</h2>
+      <p>${escape(response.answer)}</p>
+    </section>`
+  }
+  return `<section class="panel" aria-labelledby="answer-title">
+    <h2 id="answer-title">Answer</h2>
+    <p class="hint">AI-selected excerpts from the cited documents</p>
+    <p class="answer-text">${escape(response.answer)}</p>
+    <h3 id="citations-title">Source citations</h3>
+    <ol class="answer-sources" aria-labelledby="citations-title">${response.citations.map(citation => `
+      <li class="answer-source">
+        <a href="#document/${escape(org)}/${escape(citation.document_id)}">${escape(citation.filename ?? 'Source document')}</a>
+        <p class="hint">${citation.page_number == null ? 'Text block ' + citation.source_position : 'Page ' + citation.page_number}</p>
+        <blockquote>${escape(citation.quote)}</blockquote>
+      </li>`).join('')}</ol>
+  </section>`
+}
 const documentPages: Record<string, string> = {
-  documents: 'Documents', 'document-upload': 'Upload document', search: 'Search documents',
+  documents: 'Documents', 'document-upload': 'Upload document', search: 'Search documents', questions: 'Ask a question',
   document: 'Document details', 'document-access': 'Document access',
   'document-delete': 'Confirm deletion', processing: 'Processing jobs', 'processing-job': 'Processing job',
 }
@@ -679,6 +715,8 @@ async function render(): Promise<void> {
         content = documentLibrary(org, membership.organization_name, result, filter, isDocumentAdmin)
       } else if (page === 'search') {
         content = searchPage()
+      } else if (page === 'questions') {
+        content = questionPage()
       } else if (page === 'document-upload') {
         content = documentUpload(org, membership.organization_name)
       } else if (page === 'processing') {
@@ -780,6 +818,28 @@ async function submit(form: HTMLFormElement): Promise<void> {
   let next = ''
   try {
     switch (action) {
+      case 'ask-document-question': {
+        const question = field('question').trim()
+        const result = root.querySelector('#question-result')
+        const status = root.querySelector('#status')
+        const fields = form.querySelector('fieldset')
+        result?.replaceChildren()
+        if (!question || Array.from(question).length > 512) {
+          throw new Error('Enter a question between 1 and 512 characters.')
+        }
+        if (status) status.textContent = 'Finding supporting evidence…'
+        if (fields) fields.disabled = true
+        try {
+          const response = await askDocumentQuestion(org, question)
+          if (renderAtStart === renderId && renderedHash === location.hash) {
+            if (status) status.textContent = ''
+            if (result) result.innerHTML = questionResult(org, response)
+          }
+        } finally {
+          if (fields) fields.disabled = false
+        }
+        return
+      }
       case 'search-documents': {
         const query = field('query').trim()
         const mode = field('mode')

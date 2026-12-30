@@ -211,3 +211,21 @@ export interface SearchHit {
 export function searchDocuments(org: string, query: string, mode: SearchMode): Promise<{ items: SearchHit[] }> {
   return api('/organizations/' + encodeURIComponent(org) + '/search', 'POST', { query, mode })
 }
+
+export interface QuestionCitation {
+  document_id: string
+  filename: string | null
+  source_position: number
+  page_number: number | null
+  quote: string
+}
+
+export interface QuestionAnswer {
+  status: 'answered' | 'insufficient_evidence'
+  answer: string
+  citations: QuestionCitation[]
+}
+
+export function askDocumentQuestion(org: string, question: string): Promise<QuestionAnswer> {
+  return api('/organizations/' + encodeURIComponent(org) + '/questions', 'POST', { question })
+}
