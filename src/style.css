@@ -112,3 +112,5 @@ details[open] > summary { margin-bottom: 14px; }
 .document-state[data-status="indexed"] { background: #def2e9; color: #124b38; }
 .document-state[data-status="failed"] { background: #fcf0ee; color: var(--error); }
 .document-empty { margin-top: 18px; }
+
+.danger-link { color: var(--error); }

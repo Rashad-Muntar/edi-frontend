@@ -10,6 +10,7 @@ const pageSize = 20
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 let renderId = 0
 let busy = false
+let statusTimer: number | undefined
 let notice = ''
 let invitationLink: { action: 'accept' | 'reject'; org: string; token: string } | undefined
 let invitationPreview: InvitationPreview | undefined
@@ -331,11 +332,15 @@ function documentSize(bytes: number | undefined): string {
   ) + (mb ? ' MB' : ' KB')
 }
 
-function documentLibrary(org: string, name: string, documents: Page<DocumentRecord>, filter: string): string {
+function documentLibrary(org: string, name: string, documents: Page<DocumentRecord>, filter: string, admin: boolean): string {
   const path = 'documents/' + escape(org)
   const filtered = filter ? path + '?status=' + escape(filter) : path
   return `<div class="document-toolbar"><p class="muted">${escape(name)}</p>
-    <a class="button-link" href="#document-upload/${escape(org)}">Upload document</a></div>
+    <div class="document-actions">
+      ${admin ? `<a href="#processing/${escape(org)}">Processing jobs</a>` : ''}
+      <button type="button" data-reload class="quiet">Refresh library</button>
+      <a class="button-link" href="#document-upload/${escape(org)}">Upload document</a>
+    </div></div>
     <section class="panel">
       <form data-action="filter-documents" class="inline-form">
         <label>Status<select name="status">
@@ -380,18 +385,131 @@ function documentDetails(org: string, document: DocumentRecord, profile: Profile
           <div><dt>Original size</dt><dd>${documentSize(document.size_bytes)}</dd></div>`}
       </dl>
       ${document.status === 'failed' ? '<p>Processing failed. The original is still available to users with read access.</p>' : ''}
+      ${pendingDocument(document.status) ? '<p class="hint">Status updates automatically while this page is open.</p>' : ''}
       ${!deleted && admin && !owner ? '<p class="hint">Downloading another member’s original requires an explicit read grant.</p>' : ''}
       <div class="document-actions">
         ${!deleted ? `<form data-action="download-document" data-filename="${escape(filename)}">
           <button type="submit">Download original</button></form>` : ''}
         ${!deleted && admin ? `<a href="#document-access/${documentPath}">Manage access</a>` : ''}
-        ${owner || admin ? `<form data-action="${deleted ? 'cleanup-document' : 'delete-document'}">
-          <button type="submit" class="${deleted ? 'quiet' : 'danger'}">${deleted ? 'Retry original file removal' : 'Delete document'}</button></form>` : ''}
+        ${owner || admin ? deleted
+          ? '<form data-action="cleanup-document"><button type="submit" class="quiet">Retry original file removal</button></form>'
+          : `<a class="danger-link" href="#document-delete/${documentPath}">Delete document</a>` : ''}
+        ${admin && !deleted ? `<a href="#processing/${escape(org)}">Processing jobs</a>` : ''}
+        ${admin && document.status === 'uploaded'
+          ? '<form data-action="queue-document"><button type="submit" class="quiet">Queue for processing</button></form>' : ''}
         ${!deleted ? '<button type="button" data-reload class="quiet">Refresh status</button>' : ''}
       </div>
     </section>`
 }
 
+function confirmDocumentDeletion(org: string, record: DocumentRecord): string {
+  const back = 'document/' + escape(org) + '/' + escape(record.id)
+  const name = escape(record.original_filename ?? 'document')
+  return `<section class="panel">
+    <p>Delete <strong>${name}</strong> and remove its stored original, access grants, and searchable content?</p>
+    <p>Deletion cannot be undone.</p>
+    <div class="document-actions">
+      <form data-action="delete-document"><button type="submit" class="danger">Confirm deletion</button></form>
+      <a href="#${back}">Cancel</a>
+    </div>
+  </section>`
+}
+
+const jobStates = {
+  queued: 'Queued', processing: 'Processing', succeeded: 'Succeeded', failed: 'Failed',
+} as const
+type JobStatus = keyof typeof jobStates
+interface ProcessingJob {
+  id: string
+  document_id: string
+  status: JobStatus
+  attempts: number
+  failure_code: string | null
+  failure_message: string | null
+  can_retry: boolean
+  created_at: string
+  updated_at: string
+}
+
+function isJobStatus(value: string | null): value is JobStatus {
+  return value !== null && Object.hasOwn(jobStates, value)
+}
+
+function pendingDocument(status: DocumentStatus): boolean {
+  return status === 'uploaded' || status === 'queued' || status === 'processing'
+}
+
+function processingPath(org: string): string {
+  return organizationPath(org) + '/ingestion/jobs'
+}
+
+function processingList(org: string, name: string, jobs: Page<ProcessingJob>, filter: string): string {
+  const href = 'processing/' + escape(org)
+  return `<p class="muted">${escape(name)}</p><p><a href="#documents/${escape(org)}">Back to documents</a></p>
+    <section class="panel">
+      <form data-action="filter-jobs" class="inline-form">
+        <label>Job status<select name="status"><option value="">All jobs</option>
+          ${Object.entries(jobStates).map(([key, label]) =>
+            `<option value="${key}"${filter === key ? ' selected' : ''}>${label}</option>`).join('')}
+        </select></label>
+        <button type="submit" class="quiet">Apply filter</button>
+        <button type="button" data-reload class="quiet">Refresh jobs</button>
+      </form>
+      ${jobs.items.length ? `<ul class="document-list">${jobs.items.map(job => `
+        <li class="document-row" data-document="${escape(job.document_id)}"><div>
+          <a href="#processing-job/${escape(org)}/${escape(job.id)}">Job ${escape(job.id)}</a>
+          <p><a href="#document/${escape(org)}/${escape(job.document_id)}">View document</a></p>
+          <p class="muted">${escape(new Date(job.updated_at).toLocaleString())} · ${job.attempts} attempts</p>
+          ${job.failure_message ? `<p>${escape(job.failure_message)}</p>` : ''}
+        </div><span class="document-state" data-status="${job.status === 'succeeded' ? 'indexed' : job.status}">${jobStates[job.status]}</span></li>
+      `).join('')}</ul>` : '<p class="document-empty">No jobs match this view.</p>'}
+      ${paginate(filter ? href + '?status=' + escape(filter) : href, jobs)}
+    </section>`
+}
+
+function processingDetails(org: string, job: ProcessingJob, source: DocumentRecord): string {
+  const original = escape(source.original_filename ?? 'Document')
+  return `<p><a href="#processing/${escape(org)}">Back to processing jobs</a></p>
+    <section class="panel"><h2>${original}</h2>
+      <p><a href="#document/${escape(org)}/${escape(job.document_id)}">View document details</a></p>
+      <dl class="details">
+        <div><dt>Processing status</dt><dd><span class="document-state" data-status="${job.status === 'succeeded' ? 'indexed' : job.status}">${jobStates[job.status]}</span></dd></div>
+        <div><dt>Attempts</dt><dd>${job.attempts}</dd></div>
+        <div><dt>Last updated</dt><dd>${escape(new Date(job.updated_at).toLocaleString())}</dd></div>
+        ${job.failure_code ? `<div><dt>Failure code</dt><dd>${escape(job.failure_code)}</dd></div>` : ''}
+      </dl>
+      ${job.failure_message ? `<p>${escape(job.failure_message)}</p>` : ''}
+      <div class="document-actions">
+        ${job.can_retry ? '<form data-action="retry-job"><button type="submit">Retry processing</button></form>' : ''}
+        ${job.status === 'succeeded' ? '<form data-action="reprocess-job"><button type="submit" class="quiet">Reprocess document</button></form>' : ''}
+        <button type="button" data-reload class="quiet">Refresh status</button>
+      </div>
+    </section>`
+}
+
+function followStatus(id: number, status: string, readStatus: () => Promise<string>): void {
+  statusTimer = window.setTimeout(async () => {
+    if (id !== renderId) return
+    if (busy || document.hidden) {
+      followStatus(id, status, readStatus)
+      return
+    }
+    try {
+      const latest = await readStatus()
+      if (id !== renderId) return
+      if (latest !== status && !busy) void render()
+      else followStatus(id, status, readStatus)
+    } catch (error) {
+      if (id !== renderId) return
+      if (error instanceof ApiError && (error.status === 401 || error.status === 404)) {
+        if (!busy) void render()
+        else followStatus(id, status, readStatus)
+      } else {
+        showError(error)
+      }
+    }
+  }, 5000)
+}
 function documentAccess(
   org: string, document: DocumentRecord, grants: DocumentGrants, members: Page<Member>,
 ): string {
@@ -446,6 +564,7 @@ function saveOriginal(file: Blob, filename: string): void {
 let restoring = true
 
 async function render(): Promise<void> {
+  window.clearTimeout(statusTimer)
   const id = ++renderId
   const { page, org, documentId, offset, params } = route()
   const profile = currentProfile()
@@ -469,15 +588,17 @@ async function render(): Promise<void> {
   const documentPages: Record<string, string> = {
     documents: 'Documents', 'document-upload': 'Upload document',
     document: 'Document details', 'document-access': 'Document access',
+    'document-delete': 'Confirm deletion', processing: 'Processing jobs', 'processing-job': 'Processing job',
   }
   const documentPage = Object.hasOwn(documentPages, page)
   const membership = profile.memberships.find(item => item.organization_id === org)
   const isDocumentAdmin = membership?.role === 'org_admin'
-  const title = documentPage ? documentPages[page]
+  let title = documentPage ? documentPages[page]
     : page === 'organizations' ? 'Organizations' : page === 'members' ? 'Members' : 'Invitations'
-  const detailRoute = page === 'document' || page === 'document-access'
+  const detailRoute = ['document', 'document-access', 'document-delete', 'processing-job'].includes(page)
+  const adminDocumentPage = ['document-access', 'processing', 'processing-job'].includes(page)
   const validDocumentRoute = documentPage && uuid.test(org) && membership &&
-    (!detailRoute || uuid.test(documentId)) && (page !== 'document-access' || isDocumentAdmin)
+    (!detailRoute || uuid.test(documentId)) && (!adminDocumentPage || isDocumentAdmin)
   const validOrgRoute = (page === 'members' || page === 'invitations') && uuid.test(org) && canManage(profile, org)
   if (!(page === 'organizations' ? profile.is_super_admin : validDocumentRoute || validOrgRoute)) {
     frame('Access unavailable', '<p>This page is unavailable for your account.</p><a href="#account">Return to account</a>', profile)
@@ -495,13 +616,30 @@ async function render(): Promise<void> {
         const value = params.get('status')
         const filter = documentStatus(value) ? value : ''
         const result = await api<Page<DocumentRecord>>(path + query + (filter ? '&status=' + filter : ''))
-        content = documentLibrary(org, membership.organization_name, result, filter)
+        content = documentLibrary(org, membership.organization_name, result, filter, isDocumentAdmin)
       } else if (page === 'document-upload') {
         content = documentUpload(org, membership.organization_name)
+      } else if (page === 'processing') {
+        const value = params.get('status')
+        const filter = isJobStatus(value) ? value : ''
+        const jobs = await api<Page<ProcessingJob>>(processingPath(org) + query + (filter ? '&status=' + filter : ''))
+        content = processingList(org, membership.organization_name, jobs, filter)
+      } else if (page === 'processing-job') {
+        const jobPath = processingPath(org) + '/' + encodeURIComponent(documentId)
+        const job = await api<ProcessingJob>(jobPath)
+        const source = await api<DocumentRecord>(path + '/' + encodeURIComponent(job.document_id))
+        content = processingDetails(org, job, source)
+        if ((job.status === 'queued' || job.status === 'processing') && id === renderId) {
+          followStatus(id, job.status, async () => (await api<ProcessingJob>(jobPath)).status)
+        }
       } else {
         const target = path + '/' + encodeURIComponent(documentId)
         const document = await api<DocumentRecord>(target)
-        if (page === 'document-access' && document.status !== 'deleted') {
+        if (page === 'document-delete' && document.status !== 'deleted') {
+          content = isDocumentAdmin || document.uploader_id === profile.id
+            ? confirmDocumentDeletion(org, document)
+            : '<p>Only the uploader or an organization admin can delete this document.</p>'
+        } else if (page === 'document-access' && document.status !== 'deleted') {
           const memberOffset = pageOffset(params.get('members'))
           const [grants, members] = await Promise.all([
             api<DocumentGrants>(target + '/permissions' + query),
@@ -509,7 +647,11 @@ async function render(): Promise<void> {
           ])
           content = documentAccess(org, document, grants, members)
         } else {
+          if (page === 'document-delete') title = 'Document details'
           content = documentDetails(org, document, profile, isDocumentAdmin)
+          if (page === 'document' && pendingDocument(document.status) && id === renderId) {
+            followStatus(id, document.status, async () => (await api<DocumentRecord>(target)).status)
+          }
         }
       }
     } else if (page === 'organizations') {
@@ -554,7 +696,7 @@ async function submit(form: HTMLFormElement): Promise<void> {
   const destructive: Record<string, string> = {
     'deactivate-member': 'Deactivate this membership and revoke its active sessions?',
     revoke: 'Revoke this invitation?',
-    'delete-document': 'Delete this document and its stored original?',
+    'reprocess-job': 'Reprocess this document? Its current search index will be cleared while the job runs.',
     'revoke-document': 'Revoke this member’s access to the original file?',
   }
   const confirmation = destructive[action ?? ''] ??
@@ -567,6 +709,24 @@ async function submit(form: HTMLFormElement): Promise<void> {
   let next = ''
   try {
     switch (action) {
+      case 'filter-jobs': {
+        const status = field('status')
+        next = 'processing/' + org + (isJobStatus(status) ? '?status=' + status : '')
+        break
+      }
+      case 'queue-document': {
+        const job = await api<{ id: string }>(processingPath(org), 'POST', { document_id: documentId })
+        notice = 'Processing job created. Its current status is shown below.'
+        next = 'processing-job/' + org + '/' + job.id
+        break
+      }
+      case 'retry-job':
+      case 'reprocess-job': {
+        const job = processingPath(org) + '/' + encodeURIComponent(documentId)
+        await api(job + (action === 'retry-job' ? '/retry' : '/reprocess'), 'POST')
+        notice = action === 'retry-job' ? 'Retry queued.' : 'Reprocessing queued.'
+        break
+      }
       case 'filter-documents': {
         const status = field('status')
         next = 'documents/' + org + (documentStatus(status) ? '?status=' + status : '')
@@ -706,8 +866,10 @@ async function submit(form: HTMLFormElement): Promise<void> {
         notice = 'Your session has ended. Sign in again.'
         go('sign-in')
       } else {
-        if (action === 'delete-document' && error instanceof ApiError
-            && error.code === 'DOCUMENT_STORAGE_UNAVAILABLE') {
+        if (error instanceof ApiError && (
+          (action === 'delete-document' && error.code === 'DOCUMENT_STORAGE_UNAVAILABLE') ||
+          ((action === 'retry-job' || action === 'reprocess-job') && [409, 503].includes(error.status))
+        )) {
           busy = false
           await render()
         }

@@ -149,10 +149,38 @@ try {
 
     const pdfDetail = destinations[0]
     const access = pdfDetail.replace('document/', 'document-access/')
+    const processing = 'processing/' + org
+    const pdfId = pdfDetail.split('/').at(-1)
+    const jobRow = '[data-document="' + pdfId + '"]'
+    await go(processing, 'Processing jobs')
+    const jobLink = jobRow + ' a[href^="#processing-job/"]'
+    const jobPath = await until(() => evaluate(`document.querySelector(${q(jobLink)})?.getAttribute('href').slice(1)`), 'uploaded file processing job')
+    await go(jobPath, 'Processing job')
+    await text('h2', basename(pdf))
+    await text('.details', 'Attempts')
+
+    const retryable = await evaluate('!!document.querySelector("[data-action=retry-job]")')
+    if (process.env.EDI_SMOKE_EXPECT_QUEUE_UNAVAILABLE) assert(retryable, 'test queue reports an eligible failure')
+    if (retryable) {
+      await text('.details', 'Failure code')
+      await go(processing, 'Processing jobs')
+      await form('filter-jobs', { status: 'failed' })
+      await until(() => evaluate(`location.hash.includes('status=failed') && !!document.querySelector(${q(jobLink)})`), 'failed-job filter')
+      await go(jobPath, 'Processing job')
+      await form('retry-job')
+      if (process.env.EDI_SMOKE_EXPECT_QUEUE_UNAVAILABLE) {
+        await text('#error', 'queue is unavailable')
+        await text('.details', 'QUEUE_UNAVAILABLE')
+      } else {
+        await until(() => evaluate('!document.querySelector("#status")?.hidden && (!!document.querySelector("#status")?.textContent || !document.querySelector("#error")?.hidden)'), 'retry result')
+      }
+    }
+    console.log('PASS processing job list, job details, and eligible retry controls')
     await form('logout')
     await text('h1', 'Sign in')
     await form('login', { email: proofEmail, password: proofPassword })
     await text('.details', 'Employee')
+    await go(processing, 'Access unavailable')
     await go(pdfDetail, 'Document details')
     await text('#error', 'not found')
     await form('logout')
@@ -170,6 +198,7 @@ try {
 
     await form('login', { email: proofEmail, password: proofPassword })
     await text('.details', 'Employee')
+    await go(processing, 'Access unavailable')
     await go(pdfDetail, 'Document details')
     await text('h2', basename(pdf))
     assert.equal(await evaluate('document.querySelector("[data-action=delete-document]") === null'), true)
@@ -187,6 +216,7 @@ try {
 
     await form('login', { email: proofEmail, password: proofPassword })
     await text('.details', 'Employee')
+    await go(processing, 'Access unavailable')
     await go(pdfDetail, 'Document details')
     await text('#error', 'not found')
     await form('logout')
@@ -198,6 +228,12 @@ try {
     for (const [index, destination] of destinations.entries()) {
       await go(destination, 'Document details')
       await text('h2', basename(index === 0 ? pdf : docx))
+      const confirmation = destination.replace('document/', 'document-delete/')
+      await go(confirmation, 'Confirm deletion')
+      await text('.panel', 'Deletion cannot be undone.')
+      await evaluate('document.querySelector(".panel a").click()')
+      await text('h2', basename(index === 0 ? pdf : docx))
+      await go(confirmation, 'Confirm deletion')
       await form('delete-document')
       await text('#status', 'Document deleted.')
     }
