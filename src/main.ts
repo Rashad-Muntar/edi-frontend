@@ -35,13 +35,17 @@ function escape(value: string | number): string {
   })[char]!)
 }
 
-function route(): { page: string; org: string; offset: number } {
-  const [path, query] = location.hash.slice(1).split('?')
-  const [page = '', org = ''] = path.split('/')
-  const offset = Number(new URLSearchParams(query).get('offset'))
-  return { page, org, offset: Number.isSafeInteger(offset) && offset >= 0 ? offset : 0 }
+function pageOffset(value: string | null): number {
+  const offset = Number(value)
+  return Number.isSafeInteger(offset) && offset >= 0 ? offset : 0
 }
 
+function route() {
+  const [path, query] = location.hash.slice(1).split('?')
+  const [page = '', org = '', documentId = ''] = path.split('/')
+  const params = new URLSearchParams(query)
+  return { page, org, documentId, offset: pageOffset(params.get('offset')), params }
+}
 function go(path: string): void {
   if (location.hash === '#' + path) void render()
   else location.hash = path
@@ -74,6 +78,8 @@ function frame(title: string, body: string, profile?: Profile): void {
       </a>
       ${profile ? `<nav aria-label="Account navigation">
         ${nav('account', 'Account')}
+        ${adminOrg && profile.memberships.some(item => item.organization_id === adminOrg)
+          ? nav('documents/' + escape(adminOrg), 'Documents') : ''}
         ${adminOrg && canManage(profile, adminOrg) ? nav('members/' + escape(adminOrg), 'Members') : ''}
         ${profile.is_super_admin ? nav('organizations', 'Organizations') : ''}
       </nav><form data-action="logout" class="logout"><button class="quiet" type="submit">Sign out</button></form>`
@@ -195,11 +201,12 @@ function roleSelect(role: Role = 'employee'): string {
 
 function paginate(path: string, result: Page<unknown>): string {
   const { offset, limit, total } = result
+  const separator = path.includes('?') ? '&amp;' : '?'
   if (total <= limit && offset === 0) return ''
   return `<nav class="pagination" aria-label="Result pages">
-    ${offset > 0 ? `<a href="#${path}?offset=${Math.max(offset - limit, 0)}">Previous</a>` : ''}
+    ${offset > 0 ? `<a href="#${path}${separator}offset=${Math.max(offset - limit, 0)}">Previous</a>` : ''}
     <span>${result.items.length ? offset + 1 : 0}–${result.items.length ? offset + result.items.length : 0} of ${total}</span>
-    ${offset + limit < total ? `<a href="#${path}?offset=${offset + limit}">Next</a>` : ''}
+    ${offset + limit < total ? `<a href="#${path}${separator}offset=${offset + limit}">Next</a>` : ''}
   </nav>`
 }
 
@@ -292,11 +299,155 @@ function organizationsPage(result: Page<Organization>, profile: Profile): string
   </section>`
 }
 
+const documentStates = {
+  uploaded: 'Uploaded', queued: 'Queued', processing: 'Processing',
+  indexed: 'Indexed', failed: 'Failed', deleted: 'Deleted',
+} as const
+type DocumentStatus = keyof typeof documentStates
+interface DocumentRecord {
+  id: string
+  uploader_id: string
+  original_filename?: string
+  content_type?: string
+  size_bytes?: number
+  status: DocumentStatus
+  created_at: string
+  deleted_at?: string
+}
+interface DocumentGrants extends Omit<Page<string>, 'items'> {
+  user_ids: string[]
+}
+
+function documentStatus(value: string | null): value is DocumentStatus {
+  return value !== null && Object.hasOwn(documentStates, value)
+}
+
+function documentSize(bytes: number | undefined): string {
+  if (bytes === undefined) return '—'
+  if (bytes < 1024) return bytes + ' B'
+  const mb = bytes >= 1024 * 1024
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(
+    bytes / (mb ? 1024 * 1024 : 1024),
+  ) + (mb ? ' MB' : ' KB')
+}
+
+function documentLibrary(org: string, name: string, documents: Page<DocumentRecord>, filter: string): string {
+  const path = 'documents/' + escape(org)
+  const filtered = filter ? path + '?status=' + escape(filter) : path
+  return `<div class="document-toolbar"><p class="muted">${escape(name)}</p>
+    <a class="button-link" href="#document-upload/${escape(org)}">Upload document</a></div>
+    <section class="panel">
+      <form data-action="filter-documents" class="inline-form">
+        <label>Status<select name="status">
+          <option value="">All active documents</option>
+          ${Object.entries(documentStates).map(([value, label]) =>
+            `<option value="${value}"${filter === value ? ' selected' : ''}>${label}</option>`).join('')}
+        </select></label><button type="submit" class="quiet">Apply filter</button>
+      </form>
+      ${documents.items.length ? `<ul class="document-list">
+        ${documents.items.map(document => `<li class="document-row">
+          <div><a href="#document/${escape(org)}/${escape(document.id)}">${escape(document.original_filename ?? 'Deleted document')}</a>
+            <p class="muted">${escape(new Date(document.created_at).toLocaleString())}
+            ${document.size_bytes === undefined ? '' : ' · ' + documentSize(document.size_bytes)}</p></div>
+          <span class="document-state" data-status="${document.status}">${documentStates[document.status]}</span>
+        </li>`).join('')}
+      </ul>` : '<p class="document-empty">No documents match this view.</p>'}
+      ${paginate(filtered, documents)}
+    </section>`
+}
+
+function documentUpload(org: string, name: string): string {
+  return `<p class="muted">${escape(name)}</p><p><a href="#documents/${escape(org)}">Back to documents</a></p>
+    <section class="panel document-upload"><form data-action="upload-document" class="form-stack">
+      <label>Original file<input name="file" type="file" accept=".pdf,.docx" aria-describedby="file-help" required></label>
+      <p id="file-help" class="hint">Choose one PDF or DOCX up to 25 MB. Only you can read it until access is granted.</p>
+      <button type="submit">Upload document</button>
+    </form></section>`
+}
+
+function documentDetails(org: string, document: DocumentRecord, profile: Profile, admin: boolean): string {
+  const deleted = document.status === 'deleted'
+  const owner = document.uploader_id === profile.id
+  const filename = document.original_filename ?? 'Deleted document'
+  const documentPath = escape(org) + '/' + escape(document.id)
+  return `<p><a href="#documents/${escape(org)}">Back to documents</a></p>
+    <section class="panel"><h2>${escape(filename)}</h2>
+      <dl class="details">
+        <div><dt>Status</dt><dd><span class="document-state" data-status="${document.status}">${documentStates[document.status]}</span></dd></div>
+        <div><dt>Uploaded</dt><dd>${escape(new Date(document.created_at).toLocaleString())}</dd></div>
+        ${deleted ? `<div><dt>Deleted</dt><dd>${escape(document.deleted_at ? new Date(document.deleted_at).toLocaleString() : '—')}</dd></div>` :
+          `<div><dt>Original format</dt><dd>${document.content_type === 'application/pdf' ? 'PDF' : 'DOCX'}</dd></div>
+          <div><dt>Original size</dt><dd>${documentSize(document.size_bytes)}</dd></div>`}
+      </dl>
+      ${document.status === 'failed' ? '<p>Processing failed. The original is still available to users with read access.</p>' : ''}
+      ${!deleted && admin && !owner ? '<p class="hint">Downloading another member’s original requires an explicit read grant.</p>' : ''}
+      <div class="document-actions">
+        ${!deleted ? `<form data-action="download-document" data-filename="${escape(filename)}">
+          <button type="submit">Download original</button></form>` : ''}
+        ${!deleted && admin ? `<a href="#document-access/${documentPath}">Manage access</a>` : ''}
+        ${owner || admin ? `<form data-action="${deleted ? 'cleanup-document' : 'delete-document'}">
+          <button type="submit" class="${deleted ? 'quiet' : 'danger'}">${deleted ? 'Retry original file removal' : 'Delete document'}</button></form>` : ''}
+        ${!deleted ? '<button type="button" data-reload class="quiet">Refresh status</button>' : ''}
+      </div>
+    </section>`
+}
+
+function documentAccess(
+  org: string, document: DocumentRecord, grants: DocumentGrants, members: Page<Member>,
+): string {
+  const id = escape(document.id)
+  const path = 'document-access/' + escape(org) + '/' + id
+  const names = new Map(members.items.map(member => [member.user_id, member]))
+  const candidates = members.items.filter(member => member.user_id !== document.uploader_id
+    && member.membership_active && member.user_active && !grants.user_ids.includes(member.user_id))
+  return `<p><a href="#document/${escape(org)}/${id}">Back to document</a></p>
+    <p>${escape(document.original_filename ?? 'Document')}</p>
+    <section class="panel"><h2>Grant read access</h2>
+      ${candidates.length ? `<form data-action="grant-document" class="inline-form">
+        <label>Organization member<select name="member" required>
+          <option value="">Select a member</option>
+          ${candidates.map(member => `<option value="${escape(member.user_id)}">${escape(member.full_name)} · ${escape(member.email)}</option>`).join('')}
+        </select></label><button type="submit">Grant access</button></form>` : '<p>No eligible members on this page.</p>'}
+      ${members.total > members.limit || members.offset ? `<nav class="pagination" aria-label="Member pages">
+        ${members.offset ? `<a href="#${path}?members=${Math.max(0, members.offset - members.limit)}&amp;offset=${grants.offset}">Previous members</a>` : ''}
+        ${members.offset + members.limit < members.total ? `<a href="#${path}?members=${members.offset + members.limit}&amp;offset=${grants.offset}">Next members</a>` : ''}
+      </nav>` : ''}
+    </section>
+    <section class="panel"><h2>Current read grants</h2>
+      <p>The uploader has access through document ownership.</p>
+      ${grants.user_ids.map(userId => `<article class="record">
+        <strong>${escape(names.get(userId)?.email ?? userId)}</strong>
+        <form data-action="revoke-document" data-id="${escape(userId)}">
+          <button type="submit" class="danger">Revoke access</button>
+        </form></article>`).join('') || '<p>No explicit read grants.</p>'}
+      ${paginate(path + '?members=' + members.offset, { ...grants, items: grants.user_ids })}
+    </section>`
+}
+
+function uploadFile(file: FormDataEntryValue | null): { name: string; body: Blob } {
+  if (!(file instanceof File) || !file.name || file.size === 0) throw new Error('Choose a nonempty PDF or DOCX file.')
+  const name = file.name
+  const lower = name.toLowerCase()
+  const mime = lower.endsWith('.pdf') ? 'application/pdf' : lower.endsWith('.docx')
+    ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' : ''
+  if (!mime) throw new Error('Choose a PDF or DOCX file.')
+  if (file.size > 25 * 1024 * 1024) throw new Error('The file exceeds the 25 MB upload limit.')
+  return { name, body: file.slice(0, file.size, mime) }
+}
+
+function saveOriginal(file: Blob, filename: string): void {
+  const url = URL.createObjectURL(file)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 let restoring = true
 
 async function render(): Promise<void> {
   const id = ++renderId
-  const { page, org, offset } = route()
+  const { page, org, documentId, offset, params } = route()
   const profile = currentProfile()
   if (restoring) {
     frame('Restoring session', '<p>Connecting to EDI…</p>')
@@ -315,9 +466,20 @@ async function render(): Promise<void> {
     return
   }
 
-  const title = page === 'organizations' ? 'Organizations' : page === 'members' ? 'Members' : 'Invitations'
+  const documentPages: Record<string, string> = {
+    documents: 'Documents', 'document-upload': 'Upload document',
+    document: 'Document details', 'document-access': 'Document access',
+  }
+  const documentPage = Object.hasOwn(documentPages, page)
+  const membership = profile.memberships.find(item => item.organization_id === org)
+  const isDocumentAdmin = membership?.role === 'org_admin'
+  const title = documentPage ? documentPages[page]
+    : page === 'organizations' ? 'Organizations' : page === 'members' ? 'Members' : 'Invitations'
+  const detailRoute = page === 'document' || page === 'document-access'
+  const validDocumentRoute = documentPage && uuid.test(org) && membership &&
+    (!detailRoute || uuid.test(documentId)) && (page !== 'document-access' || isDocumentAdmin)
   const validOrgRoute = (page === 'members' || page === 'invitations') && uuid.test(org) && canManage(profile, org)
-  if (!(page === 'organizations' ? profile.is_super_admin : validOrgRoute)) {
+  if (!(page === 'organizations' ? profile.is_super_admin : validDocumentRoute || validOrgRoute)) {
     frame('Access unavailable', '<p>This page is unavailable for your account.</p><a href="#account">Return to account</a>', profile)
     return
   }
@@ -327,7 +489,30 @@ async function render(): Promise<void> {
   const query = '?limit=' + pageSize + '&offset=' + offset
   try {
     let content: string
-    if (page === 'organizations') {
+    if (validDocumentRoute && membership) {
+      const path = organizationPath(org) + '/documents'
+      if (page === 'documents') {
+        const value = params.get('status')
+        const filter = documentStatus(value) ? value : ''
+        const result = await api<Page<DocumentRecord>>(path + query + (filter ? '&status=' + filter : ''))
+        content = documentLibrary(org, membership.organization_name, result, filter)
+      } else if (page === 'document-upload') {
+        content = documentUpload(org, membership.organization_name)
+      } else {
+        const target = path + '/' + encodeURIComponent(documentId)
+        const document = await api<DocumentRecord>(target)
+        if (page === 'document-access' && document.status !== 'deleted') {
+          const memberOffset = pageOffset(params.get('members'))
+          const [grants, members] = await Promise.all([
+            api<DocumentGrants>(target + '/permissions' + query),
+            api<Page<Member>>(organizationPath(org) + '/users?limit=' + pageSize + '&offset=' + memberOffset),
+          ])
+          content = documentAccess(org, document, grants, members)
+        } else {
+          content = documentDetails(org, document, profile, isDocumentAdmin)
+        }
+      }
+    } else if (page === 'organizations') {
       content = organizationsPage(await api<Page<Organization>>('/organizations' + query), profile)
     } else {
       const path = organizationPath(org)
@@ -357,16 +542,20 @@ async function submit(form: HTMLFormElement): Promise<void> {
   if (busy || restoring) return
   const action = form.dataset.action
   const id = form.dataset.id ?? ''
-  const { org } = route()
+  const { org, documentId } = route()
   const data = new FormData(form)
   const field = (name: string) => String(data.get(name) ?? '')
   const path = organizationPath(org)
+  const documents = path + '/documents'
+  const document = documents + '/' + encodeURIComponent(documentId)
   const users = path + '/users'
   const invites = users + '/invitations'
   const renderAtStart = renderId
   const destructive: Record<string, string> = {
     'deactivate-member': 'Deactivate this membership and revoke its active sessions?',
     revoke: 'Revoke this invitation?',
+    'delete-document': 'Delete this document and its stored original?',
+    'revoke-document': 'Revoke this member’s access to the original file?',
   }
   const confirmation = destructive[action ?? ''] ??
     (action === 'update-org' && field('active') === 'false' ? 'Save this organization as inactive and revoke organization sessions?' :
@@ -378,6 +567,39 @@ async function submit(form: HTMLFormElement): Promise<void> {
   let next = ''
   try {
     switch (action) {
+      case 'filter-documents': {
+        const status = field('status')
+        next = 'documents/' + org + (documentStatus(status) ? '?status=' + status : '')
+        break
+      }
+      case 'upload-document': {
+        const file = uploadFile(data.get('file'))
+        const announcement = root.querySelector('#status')
+        if (announcement) announcement.textContent = 'Uploading original…'
+        const result = await api<{ id: string }>(documents + '?filename=' + encodeURIComponent(file.name), 'POST', file.body)
+        notice = 'Original uploaded. Processing status is shown below.'
+        next = 'document/' + org + '/' + result.id
+        break
+      }
+      case 'download-document': {
+        const original = await api<Blob>(document + '/download', 'GET', undefined, 'blob')
+        if (renderAtStart === renderId) saveOriginal(original, form.dataset.filename ?? 'original')
+        return
+      }
+      case 'delete-document':
+      case 'cleanup-document':
+        await api(document, 'DELETE')
+        notice = action === 'delete-document' ? 'Document deleted.' : 'Original file removal confirmed.'
+        next = 'documents/' + org
+        break
+      case 'grant-document':
+      case 'revoke-document': {
+        const member = action === 'grant-document' ? field('member') : id
+        if (!uuid.test(member)) throw new Error('Select an organization member.')
+        await api(document + '/permissions/' + encodeURIComponent(member), action === 'grant-document' ? 'PUT' : 'DELETE')
+        notice = action === 'grant-document' ? 'Read access granted.' : 'Read access revoked.'
+        break
+      }
       case 'login':
         await signIn(field('email').trim(), field('password'))
         next = 'account'
@@ -484,6 +706,13 @@ async function submit(form: HTMLFormElement): Promise<void> {
         notice = 'Your session has ended. Sign in again.'
         go('sign-in')
       } else {
+        if (action === 'delete-document' && error instanceof ApiError
+            && error.code === 'DOCUMENT_STORAGE_UNAVAILABLE') {
+          busy = false
+          await render()
+        }
+        const announcement = root.querySelector('#status')
+        if (announcement) announcement.textContent = ''
         showError(error)
       }
     }

@@ -7,6 +7,7 @@ export interface Membership {
 }
 
 export interface Profile {
+  id: string
   full_name: string
   email: string
   is_super_admin: boolean
@@ -72,16 +73,18 @@ const base = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, ''
 let session: Session | undefined
 let refreshInProgress: Promise<Profile> | undefined
 
-async function request<T>(path: string, method: string, body?: object, token?: string): Promise<T> {
-  const headers = new Headers({ Accept: 'application/json' })
+async function request<T>(
+  path: string, method: string, body?: object, token?: string, format: 'json' | 'blob' = 'json',
+): Promise<T> {
+  const headers = new Headers({ Accept: format === 'blob' ? '*/*' : 'application/json' })
   if (token) headers.set('Authorization', 'Bearer ' + token)
-  if (body) headers.set('Content-Type', 'application/json')
+  if (body) headers.set('Content-Type', body instanceof Blob ? body.type : 'application/json')
 
   let response: Response
   try {
     response = await fetch(base + path, {
       method, headers, credentials: 'include', cache: 'no-store',
-      body: body ? JSON.stringify(body) : undefined,
+      body: body instanceof Blob ? body : body ? JSON.stringify(body) : undefined,
     })
   } catch {
     throw new Error('The EDI API is unreachable. Check the connection and try again.')
@@ -91,7 +94,7 @@ async function request<T>(path: string, method: string, body?: object, token?: s
     throw new ApiError(response.status, error)
   }
   if (response.status === 204) return undefined as T
-  return await response.json() as T
+  return (format === 'blob' ? await response.blob() : await response.json()) as T
 }
 
 function acceptSession(value: Session): Profile {
@@ -116,16 +119,18 @@ export function refresh(): Promise<Profile> {
   return refreshInProgress
 }
 
-export async function api<T>(path: string, method = 'GET', body?: object): Promise<T> {
+export async function api<T>(
+  path: string, method = 'GET', body?: object, format: 'json' | 'blob' = 'json',
+): Promise<T> {
   if (!session) throw new ApiError(401, { error: { message: 'Your session has ended. Sign in again.' } })
   const token = session.access_token
   try {
-    return await request<T>(path, method, body, token)
+    return await request<T>(path, method, body, token, format)
   } catch (error) {
     if (!(error instanceof ApiError) || error.status !== 401) throw error
     if (session?.access_token === token) await refresh()
     if (!session) throw error
-    return await request<T>(path, method, body, session.access_token)
+    return await request<T>(path, method, body, session.access_token, format)
   }
 }
 
