@@ -1,14 +1,14 @@
 import './style.css'
 import {
-  acceptInvitation, api, ApiError, askDocumentQuestion, currentProfile, loadProfile, refresh,
-  getConversation, getEvaluationDataset, getEvaluationRun, listConversations, listEvaluationRuns,
+  acceptInvitation, api, ApiError, askDocumentQuestion, askPlayground, currentProfile, loadProfile, refresh,
+  getConversation, getEvaluationDataset, getEvaluationRun, getPlaygroundPrompts, listConversations, listEvaluationRuns,
   previewInvitation, rejectInvitation, saveConversationQuestion, startEvaluationRun,
   searchDocuments, signIn, signOut, startConversation, switchOrganization,
 } from './api'
 import type {
   ConversationHistory, ConversationPage, ConversationSummary, EvaluationDataset, EvaluationDetail,
   EvaluationRun, Invitation, InvitationPreview,
-  Member, Organization, Page, Profile, QuestionAnswer, Role, SearchHit, SearchMode,
+  Member, Organization, Page, PlaygroundResult, Profile, QuestionAnswer, Role, SearchHit, SearchMode,
 } from './api'
 
 const root = document.querySelector<HTMLElement>('#app')!
@@ -718,7 +718,8 @@ function evaluationStatus(run: EvaluationRun): string {
 function evaluationList(org: string, runs: EvaluationRun[], offset: number): string {
   const path = 'evaluations/' + escape(org)
   const active = runs.find(evaluationActive)
-  return `<p><a href="#evaluation-dataset/${escape(org)}">Review benchmark dataset</a></p>
+  return `<p><a href="#evaluation-playground/${escape(org)}">Open RAG playground</a></p>
+    <p><a href="#evaluation-dataset/${escape(org)}">Review benchmark dataset</a></p>
     <section class="panel">
       <h2>Start a benchmark</h2>
       <form data-action="start-evaluation">
@@ -739,6 +740,47 @@ function evaluationList(org: string, runs: EvaluationRun[], offset: number): str
         </li>`).join('')}</ul>` : '<p>No benchmark runs on this page.</p>'}
       ${historyPagination(path, { items: runs, offset, limit: pageSize + 1 }, 'Benchmark pages')}
     </section>`
+}
+
+function playgroundPage(org: string, prompts: string[]): string {
+  return `<p><a href="#evaluations/${escape(org)}">Back to evaluations</a></p>
+    <section class="panel">
+      <p>Test retrieval and answers against the synthetic evaluation corpus.</p>
+      <form data-action="ask-playground" class="form-grid">
+        <label>Question<textarea id="playground-question" name="question" rows="3" required maxlength="512"></textarea></label>
+        <div><button type="submit">Send question</button></div>
+      </form>
+    </section>
+    <details class="panel" open>
+      <summary>Example questions</summary>
+      <ol class="playground-prompts">${prompts.map(prompt => `<li>
+        <span>${escape(prompt)}</span>
+        <button type="button" class="quiet" data-copy-playground="${escape(prompt)}" aria-label="Copy question: ${escape(prompt)}">Copy</button>
+      </li>`).join('')}</ol>
+    </details>
+    <div id="playground-result"></div>`
+}
+
+function playgroundResult(result: PlaygroundResult): string {
+  const { chunks, response } = result
+  return `<section class="panel" aria-labelledby="playground-chunks-heading">
+    <h2 id="playground-chunks-heading">Retrieved chunks (${chunks.length})</h2>
+    ${chunks.length ? `<ol class="playground-chunks">${chunks.map(chunk => `<li value="${chunk.rank}">
+      <strong>Rank ${chunk.rank}</strong> · ${escape(chunk.filename ?? 'Synthetic source')} ·
+      Page ${chunk.page_number ?? chunk.source_position} · Chunk ${chunk.chunk_position} ·
+      Characters ${chunk.source_start}–${chunk.source_end}
+      <p class="search-passage">${escape(chunk.passage)}</p>
+    </li>`).join('')}</ol>` : '<p>No chunks were retrieved.</p>'}
+  </section>
+  <section class="panel" aria-labelledby="playground-answer-heading">
+    <h2 id="playground-answer-heading">Model answer</h2>
+    ${response.status === 'insufficient_evidence' ? '<p><strong>Insufficient evidence</strong></p>' : ''}
+    <p class="answer-text">${escape(response.answer)}</p>
+    ${response.citations.length ? `<h3>Sources</h3><ul class="answer-source">${response.citations.map(source => `<li>
+      <strong>${escape(source.filename ?? 'Synthetic source')}</strong> · Page ${source.page_number ?? source.source_position}
+      <blockquote>${escape(source.quote)}</blockquote>
+    </li>`).join('')}</ul>` : ''}
+  </section>`
 }
 
 function evaluationDataset(org: string, dataset: EvaluationDataset): string {
@@ -865,6 +907,7 @@ const documentPages: Record<string, string> = {
   documents: 'Documents', 'document-upload': 'Upload document', search: 'Search documents', questions: 'Ask a question',
   conversations: 'Conversations', conversation: 'Conversation',
   evaluations: 'Evaluations', 'evaluation-dataset': 'Benchmark dataset', 'evaluation-run': 'Benchmark run',
+  'evaluation-playground': 'RAG playground',
   document: 'Document details', 'document-access': 'Document access',
   'document-delete': 'Confirm deletion', processing: 'Processing jobs', 'processing-job': 'Processing job',
 }
@@ -902,7 +945,7 @@ async function render(): Promise<void> {
   let title = documentPage ? documentPages[page]
     : page === 'organizations' ? 'Organizations' : page === 'members' ? 'Members' : 'Invitations'
   const detailRoute = ['document', 'document-access', 'document-delete', 'processing-job', 'conversation', 'evaluation-run'].includes(page)
-  const evaluationPage = ['evaluations', 'evaluation-dataset', 'evaluation-run'].includes(page)
+  const evaluationPage = ['evaluations', 'evaluation-dataset', 'evaluation-run', 'evaluation-playground'].includes(page)
   const adminDocumentPage = ['document-access', 'processing', 'processing-job'].includes(page)
   const validEvaluationRoute = evaluationPage && profile.is_super_admin && uuid.test(org) &&
     (!detailRoute || uuid.test(documentId))
@@ -933,6 +976,8 @@ async function render(): Promise<void> {
       const organization = await api<Organization>(organizationPath(org))
       if (page === 'evaluations') {
         content = evaluationList(org, await listEvaluationRuns(org, offset, pageSize + 1), offset)
+      } else if (page === 'evaluation-playground') {
+        content = playgroundPage(org, await getPlaygroundPrompts(org))
       } else if (page === 'evaluation-dataset') {
         content = evaluationDataset(org, await getEvaluationDataset(org))
       } else {
@@ -1069,6 +1114,20 @@ async function submit(form: HTMLFormElement): Promise<void> {
   let next = ''
   try {
     switch (action) {
+      case 'ask-playground': {
+        const output = root.querySelector('#playground-result')
+        const question = field('question').trim()
+        if (!output || !question) throw new Error('Enter a question.')
+        output.replaceChildren()
+        const status = root.querySelector('#status')
+        if (status) status.textContent = 'Retrieving chunks and generating an answer…'
+        const result = await askPlayground(org, question)
+        if (renderAtStart === renderId && renderedHash === location.hash) {
+          output.innerHTML = playgroundResult(result)
+          if (status) status.textContent = 'Playground results ready.'
+        }
+        return
+      }
       case 'start-evaluation': {
         const cutoffs = data.getAll('cutoff').map(Number)
         if (!cutoffs.length) throw new Error('Select at least one retrieval cutoff.')
@@ -1353,7 +1412,22 @@ root.addEventListener('submit', event => {
   void submit(event.target)
 })
 root.addEventListener('click', event => {
-  if (event.target instanceof HTMLElement && event.target.closest('[data-reload]')) void render()
+  if (!(event.target instanceof HTMLElement)) return
+  if (event.target.closest('[data-reload]')) void render()
+  const prompt = event.target.closest<HTMLElement>('[data-copy-playground]')?.dataset.copyPlayground
+  if (!prompt) return
+  const question = root.querySelector<HTMLTextAreaElement>('#playground-question')
+  question?.focus()
+  if (!navigator.clipboard) {
+    if (question) question.value = prompt
+    return
+  }
+  void navigator.clipboard.writeText(prompt).then(() => {
+    const status = root.querySelector('#status')
+    if (status && question?.isConnected) status.textContent = 'Question copied. Paste it into the Question field.'
+  }).catch(() => {
+    if (question?.isConnected) question.value = prompt
+  })
 })
 function recheckDocumentPage(): void {
   if (!busy && !document.hidden && currentProfile() && Object.hasOwn(documentPages, route().page)) {

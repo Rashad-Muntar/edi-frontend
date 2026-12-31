@@ -693,10 +693,77 @@ try {
     await text('h1', 'Sign in')
     console.log('PASS platform evaluation access, benchmark results, and tenant, organization admin, and employee access denial')
   }
+  async function playgroundJourney() {
+    const employee = process.env.EDI_SMOKE_DOCUMENT_READER_EMAIL
+    const orgAdmin = process.env.EDI_SMOKE_ORG_ADMIN_EMAIL
+    assert(employee && orgAdmin, 'Set the employee and organization admin test emails.')
+    await form('login', { email: admin, password: adminPassword })
+    await text('.details', 'Platform super admin')
+    await go('organizations', 'Organizations')
+    const link = 'a[href^="#evaluations/"]'
+    const dashboard = await until(() => evaluate(
+      'document.querySelector(' + q(link) + ')?.getAttribute("href")?.slice(1)',
+    ), 'platform evaluation link')
+    await go(dashboard, 'Switch organization')
+    await form('switch-document-org')
+    await text('h1', 'Evaluations')
+    const playground = 'evaluation-playground/' + dashboard.split('/').at(-1)
+    await go(playground, 'RAG playground')
+    await text('summary', 'Example questions')
+    const prompts = await evaluate('Array.from(document.querySelectorAll("[data-copy-playground]"), button => button.dataset.copyPlayground)')
+    assert.equal(prompts.length, 10)
+    await send('Browser.grantPermissions', {
+      origin: frontend,
+      permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+    })
+    const positive = prompts.find(prompt => prompt.includes('commercial storage'))
+    assert(positive, 'The example list must include the Birch exclusion check.')
+    await send('Page.bringToFront')
+    const button = await evaluate(`(() => {
+      const button = [...document.querySelectorAll('[data-copy-playground]')]
+        .find(item => item.dataset.copyPlayground === ${q(positive)})
+      button.scrollIntoView({ block: 'center' })
+      const { x, y, width, height } = button.getBoundingClientRect()
+      return { x: x + width / 2, y: y + height / 2 }
+    })()`)
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...button, button: 'left', clickCount: 1 })
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...button, button: 'left', clickCount: 1 })
+    await text('#status', 'Question copied')
+    const copied = await evaluate('navigator.clipboard.readText()')
+    assert.equal(copied, positive)
+    await form('ask-playground', { question: copied })
+    await until(() => evaluate('!!document.querySelector("#playground-answer-heading")'), 'live model answer', 1800)
+    const answer = await evaluate('document.querySelector("#playground-result .answer-text").textContent')
+    assert.match(answer, /The Birch policy excludes losses caused by commercial storage[.]/)
+    await text('#playground-result blockquote', 'commercial storage')
+    assert.deepEqual(
+      await evaluate('Array.from(document.querySelectorAll(".playground-chunks li"), item => item.value)'),
+      [1, 2, 3, 4],
+    )
+    await text('.playground-chunks li', 'Chunk')
+    await form('ask-playground', { question: prompts.at(-1) })
+    await until(() => evaluate('document.querySelector("#playground-result")?.textContent.includes("Insufficient evidence")'), 'restricted prompt abstention', 1800)
+    const sources = await evaluate('document.querySelector(".playground-chunks")?.textContent.toLowerCase()')
+    assert(!sources?.includes('yew.txt') && !sources?.includes('zelkova.txt'))
+    await form('logout')
+    await text('h1', 'Sign in')
+    for (const email of [orgAdmin, employee]) {
+      await form('login', { email, password: adminPassword })
+      await text('h1', 'Your account')
+      await go(playground, 'Access unavailable')
+      assert.equal(await evaluate('document.querySelector("#playground-question")'), null)
+      await form('logout')
+      await text('h1', 'Sign in')
+    }
+    console.log('PASS live RAG playground clipboard, ranked chunks, grounded answer, restricted-source abstention, and role restrictions')
+  }
+
   await send('Page.enable')
   await send('Page.navigate', { url: frontend })
   await text('h1', 'Sign in')
-  if (process.env.EDI_SMOKE_EVALUATION_RUN_FILE) {
+  if (process.env.EDI_SMOKE_PLAYGROUND === '1') {
+    await playgroundJourney()
+  } else if (process.env.EDI_SMOKE_EVALUATION_RUN_FILE) {
     await evaluationJourney()
   } else if (process.env.EDI_SMOKE_HISTORY_FIXTURES) {
     await conversationJourney()

@@ -350,6 +350,19 @@ export function getEvaluationDataset(org: string): Promise<EvaluationDataset> {
   return api(evaluationsPath(org) + '/dataset')
 }
 
+export interface PlaygroundResult {
+  chunks: (SearchHit & { rank: number; chunk_position: number; source_start: number; source_end: number })[]
+  response: QuestionAnswer
+}
+
+export function getPlaygroundPrompts(org: string): Promise<string[]> {
+  return api(evaluationsPath(org) + '/playground')
+}
+
+export function askPlayground(org: string, question: string): Promise<PlaygroundResult> {
+  return api(evaluationsPath(org) + '/playground', 'POST', { question })
+}
+
 export function listEvaluationRuns(org: string, offset: number, limit: number): Promise<EvaluationRun[]> {
   return api(evaluationsPath(org) + '/runs' + paginationQuery(offset, limit))
 }
