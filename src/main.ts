@@ -745,7 +745,7 @@ function evaluationList(org: string, runs: EvaluationRun[], offset: number): str
 function playgroundPage(org: string, prompts: string[]): string {
   return `<p><a href="#evaluations/${escape(org)}">Back to evaluations</a></p>
     <section class="panel">
-      <p>Test retrieval and answers against the synthetic evaluation corpus.</p>
+      <p>Gemini 3.5 Flash-Lite receives your question and the retrieved synthetic excerpts. Use synthetic test questions.</p>
       <form data-action="ask-playground" class="form-grid">
         <label>Question<textarea id="playground-question" name="question" rows="3" required maxlength="512"></textarea></label>
         <div><button type="submit">Send question</button></div>
@@ -773,7 +773,7 @@ function playgroundResult(result: PlaygroundResult): string {
     </li>`).join('')}</ol>` : '<p>No chunks were retrieved.</p>'}
   </section>
   <section class="panel" aria-labelledby="playground-answer-heading">
-    <h2 id="playground-answer-heading">Model answer</h2>
+    <h2 id="playground-answer-heading">Gemini answer</h2>
     ${response.status === 'insufficient_evidence' ? '<p><strong>Insufficient evidence</strong></p>' : ''}
     <p class="answer-text">${escape(response.answer)}</p>
     ${response.citations.length ? `<h3>Sources</h3><ul class="answer-source">${response.citations.map(source => `<li>
