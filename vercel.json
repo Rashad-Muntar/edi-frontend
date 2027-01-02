@@ -3,7 +3,7 @@
   "rewrites": [
     {
       "source": "/api/v1/:path*",
-      "destination": "https://laptop-gdu6qor8.tail1f6663.ts.net/api/v1/:path*"
+      "destination": "https://edi-1-u3r1.onrender.com/api/v1/:path*"
     }
   ]
 }
