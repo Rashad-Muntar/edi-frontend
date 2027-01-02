@@ -82,7 +82,7 @@ function nav(path: string, label: string): string {
   return `<a href="#${path}"${selected ? ' aria-current="page"' : ''}>${label}</a>`
 }
 
-function frame(title: string, body: string, profile?: Profile): void {
+function frame(title: string, body: string, profile?: Profile, landing = false): void {
   renderedHash = location.hash
   document.title = title + ' | EDI'
   const adminOrg = profile?.active_organization_id
@@ -110,7 +110,7 @@ function frame(title: string, body: string, profile?: Profile): void {
     if (profile.is_super_admin) addLink('organizations', 'Organizations')
   }
   flushSync(() => dashboard.render(createElement(Dashboard, {
-    title, body, links, signedIn: !!profile, workspace: workspace?.organization_name, notice, busy,
+    title, body, links, landing, signedIn: !!profile, workspace: workspace?.organization_name, notice, busy,
   })))
   notice = ''
   root.querySelector('h1')?.focus()
@@ -922,6 +922,10 @@ async function render(): Promise<void> {
   const id = ++renderId
   const { page, org, documentId, offset, params } = route()
   const profile = currentProfile()
+  if (!page && location.pathname === '/') {
+    frame('Enterprise Document Intelligence', '', undefined, true)
+    return
+  }
   if (restoring) {
     frame('Restoring session', '<p>Connecting to EDI…</p>')
     return
