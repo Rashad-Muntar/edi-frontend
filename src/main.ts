@@ -1,4 +1,8 @@
 import './style.css'
+import { createElement } from 'react'
+import { createRoot } from 'react-dom/client'
+import { flushSync } from 'react-dom'
+import { Dashboard } from './dashboard'
 import {
   acceptInvitation, api, ApiError, askDocumentQuestion, askPlayground, currentProfile, loadProfile, refresh,
   getConversation, getEvaluationDataset, getEvaluationRun, getPlaygroundPrompts, listConversations, listEvaluationRuns,
@@ -12,6 +16,7 @@ import type {
 } from './api'
 
 const root = document.querySelector<HTMLElement>('#app')!
+const dashboard = createRoot(root)
 const pageSize = 20
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 let renderId = 0
@@ -82,32 +87,31 @@ function frame(title: string, body: string, profile?: Profile): void {
   document.title = title + ' | EDI'
   const adminOrg = profile?.active_organization_id
   const workspace = profile?.memberships.find(item => item.organization_id === adminOrg)
-  root.innerHTML = `
-    <header class="top">
-      <a class="brand" href="#${profile ? 'account' : 'sign-in'}" aria-label="EDI home">
-        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><span>EDI</span>
-      </a>
-      ${profile ? `<nav aria-label="Account navigation">
-        ${nav('account', 'Account')}
-        ${adminOrg && profile.memberships.some(item => item.organization_id === adminOrg)
-          ? nav('documents/' + escape(adminOrg), 'Documents')
-            + nav('search/' + escape(adminOrg), 'Search') + nav('questions/' + escape(adminOrg), 'Ask a question')
-            + nav('conversations/' + escape(adminOrg), 'Conversations') : ''}
-        ${adminOrg && canManage(profile, adminOrg) ? nav('members/' + escape(adminOrg), 'Members') : ''}
-        ${profile.is_super_admin && adminOrg ? nav('evaluations/' + escape(adminOrg), 'Evaluations') : ''}
-        ${profile.is_super_admin ? nav('organizations', 'Organizations') : ''}
-      </nav><form data-action="logout" class="logout"><button class="quiet" type="submit">Sign out</button></form>`
-      : `<nav aria-label="Account access">${nav('sign-in', 'Sign in')}</nav>`}
-    </header>
-    <main id="main" class="${profile ? 'workspace' : 'access'}" aria-busy="${busy}">
-      <section class="${profile ? 'workspace-content' : 'access-card'}">
-        ${workspace ? `<p class="workspace-label">Organization: <strong>${escape(workspace.organization_name)}</strong></p>` : ''}
-        <h1 tabindex="-1">${escape(title)}</h1>
-        <p id="status" class="status" role="status">${escape(notice)}</p>
-        <p id="error" class="error" role="alert" hidden></p>
-        ${body}
-      </section>
-    </main>`
+  const currentPage = route().page || 'account'
+  const selectedPage = currentPage.startsWith('document') || currentPage.startsWith('processing') ? 'documents'
+    : currentPage.startsWith('evaluation') ? 'evaluations'
+    : currentPage === 'conversation' ? 'conversations'
+    : currentPage === 'invitations' ? 'members'
+    : currentPage
+  const links: { path: string; label: string; selected: boolean }[] = []
+  const addLink = (path: string, label: string) => {
+    links.push({ path, label, selected: selectedPage === path.split('/')[0] })
+  }
+  if (profile) {
+    addLink('account', 'Account')
+    if (adminOrg && workspace) {
+      addLink('documents/' + adminOrg, 'Documents')
+      addLink('search/' + adminOrg, 'Search')
+      addLink('questions/' + adminOrg, 'Ask a question')
+      addLink('conversations/' + adminOrg, 'Conversations')
+    }
+    if (adminOrg && canManage(profile, adminOrg)) addLink('members/' + adminOrg, 'Members')
+    if (adminOrg && profile.is_super_admin) addLink('evaluations/' + adminOrg, 'Evaluations')
+    if (profile.is_super_admin) addLink('organizations', 'Organizations')
+  }
+  flushSync(() => dashboard.render(createElement(Dashboard, {
+    title, body, links, signedIn: !!profile, workspace: workspace?.organization_name, notice, busy,
+  })))
   notice = ''
   root.querySelector('h1')?.focus()
 }
@@ -1406,8 +1410,8 @@ async function submit(form: HTMLFormElement): Promise<void> {
   }
 }
 
-root.addEventListener('submit', event => {
-  if (!(event.target instanceof HTMLFormElement)) return
+document.addEventListener('submit', event => {
+  if (!(event.target instanceof HTMLFormElement) || !event.target.dataset.action) return
   event.preventDefault()
   void submit(event.target)
 })

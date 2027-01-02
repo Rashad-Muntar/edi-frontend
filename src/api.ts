@@ -69,7 +69,9 @@ export class ApiError extends Error {
   }
 }
 
-const base = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, '')
+// Vercel forwards this same-origin path so refresh cookies stay on the frontend origin.
+const base = (import.meta.env.DEV ? import.meta.env.VITE_API_BASE_URL || '/api/v1' : '/api/v1')
+  .replace(/\/+$/, '')
 let session: Session | undefined
 let sessionContext = 0
 let refreshInProgress: Promise<Profile> | undefined
