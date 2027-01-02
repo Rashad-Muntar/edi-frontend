@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { BookOpen, Building2, FileText, LayoutGrid, LogOut, MessageSquare, Moon, Search, Sun, Users } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Landing } from './landing'
 import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger, useSidebar } from '@/components/ui/sidebar'
 
 const icons = { account: LayoutGrid, documents: FileText, search: Search, questions: MessageSquare, conversations: BookOpen, members: Users, organizations: Building2, evaluations: LayoutGrid }
@@ -12,6 +13,7 @@ type DashboardProps = {
   body: string
   links: Link[]
   signedIn: boolean
+  landing?: boolean
   workspace?: string
   notice: string
   busy: boolean
@@ -44,7 +46,7 @@ function WorkspaceMenu({ links }: { links: Link[] }) {
   </nav>
 }
 
-export function Dashboard({ title, body, links, signedIn, workspace, notice, busy }: DashboardProps) {
+export function Dashboard({ title, body, links, signedIn, landing, workspace, notice, busy }: DashboardProps) {
   const [dark, setDark] = useState(initialDark)
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
@@ -57,7 +59,9 @@ export function Dashboard({ title, body, links, signedIn, workspace, notice, bus
 
   const themeButton = <Button variant="ghost" size="icon" type="button" onClick={toggleTheme}
     aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}>{dark ? <Sun /> : <Moon />}</Button>
-  const brand = <a href={signedIn ? '#account' : '#sign-in'} className="flex items-center gap-2.5 text-sm font-semibold no-underline">
+  if (landing) return <Landing themeButton={themeButton} />
+
+  const brand = <a href={signedIn ? '#account' : '/'} className="flex items-center gap-2.5 text-sm font-semibold no-underline">
     <span className="grid size-8 place-items-center rounded-md bg-primary text-primary-foreground"><FileText className="size-4" /></span>
     <span>EDI Workspace</span>
   </a>
